@@ -254,6 +254,24 @@ pub(crate) async fn api_live(State(sh): State<Shared>) -> impl IntoResponse {
       (header::CACHE_CONTROL, "no-store")], body)
 }
 
+/// Who are you? — the handshake both peers use before trusting a port.
+///
+/// The app probes this before it decides to use a server it did not start, and
+/// every page checks it before rendering. An older build answers 404 here (it
+/// predates the endpoint), which is exactly the signal we want: 404 means
+/// "not our protocol", not "no data".
+pub(crate) async fn api_hello() -> impl IntoResponse {
+    let body = serde_json::to_vec(&json!({
+        "app": "tokendance-server",
+        "protocol": PROTOCOL,
+        // informational: the server crate's version, not the app's
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+    })).unwrap();
+    ([(header::CONTENT_TYPE, "application/json; charset=utf-8"),
+      (header::CACHE_CONTROL, "no-store")], body)
+}
+
 pub(crate) async fn api_settings_get(State(sh): State<Shared>) -> impl IntoResponse {
     let prefs = lock(&sh.0.prefs).clone();
     let body = serde_json::to_vec(&prefs).unwrap();

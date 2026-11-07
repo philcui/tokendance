@@ -54,8 +54,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
     var hudDragging = false
     var spinTimer: Timer?
     var records: [[String: Any]] = []
-    let api = URL(string: "http://127.0.0.1:8737/api/data")!
-    let liveApi = URL(string: "http://127.0.0.1:8737/api/live")!
+    /// 本地服务的端口与基地址。**不是常量**：8737 可能被别的进程占着（一个旧版本的
+    /// tokendance-server、或者完全无关的程序），这时会退到 8738/8739/8740。
+    /// 页面用的是相对 URL，会跟着服务走；app 这边所有请求都必须走 `serverBase`。
+    var serverPort = 8737
+    var serverBase: URL { URL(string: "http://127.0.0.1:\(serverPort)")! }
+    var api: URL { serverBase.appendingPathComponent("api/data") }
+    var liveApi: URL { serverBase.appendingPathComponent("api/live") }
+    /// 必须与 rust-server/src/model.rs 的 `PROTOCOL` 一致；改协议时两边一起改。
+    static let serverProtocol = 1
+    /// 握手/启动正在进行，防止 1 秒轮询把人手打断成并发启动。
+    var serverStarting = false
+    /// 退到非 8737 端口时，菜单里显示一行说明。
+    var serverNote: String?
     /// Source names in agent-id order. The server owns this list — it ships with
     /// `/api/data` and is what `aggregate()` sizes its per-agent arrays from, so
     /// adding a source to the server is enough for it to appear here. Starting
@@ -245,6 +256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        // 先清掉开发期可能留下的 LaunchAgent（它会用 KeepAlive 一直占着
+        // 8737 跑一个旧二进制），再握手选端口。
+        disableLegacyLaunchAgent()
+        ensureServerRunning()
         statusItem = NSStatusBar.system.statusItem(withLength: 34)  // icon-only:
         // the menu bar on this machine is packed; anything wider gets evicted
         // to the overflow slot (screen far-left, hidden under app menus)
@@ -505,31 +520,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
     /// loop by the 1 s poll.
     var lastSpawnAttempt: TimeInterval = 0
 
-    func serverBinaryCandidates() -> [URL] {
-        var out: [URL] = []
-        if let u = Bundle.main.url(forResource: "tokendance-server", withExtension: nil) {
-            out.append(u)
-        }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        out.append(home.appendingPathComponent(".local/bin/tokendance-server"))
-        out.append(URL(fileURLWithPath: "/usr/local/bin/tokendance-server"))
-        return out
+    /// 开发期（1.4.0 之前）留下过一个 LaunchAgent：登录时以 KeepAlive 跑
+    /// `~/.local/bin/tokendance-server`，于是它会永远占着 8737，新版本 app 的页面
+    /// 就在跟旧协议说话。只处理**我们自己的那个 label**，且 plist 内容必须提到
+    /// tokendance-server；停掉后挪进 `~/.tokendance/backup/`，随时能拿回来。
+    func disableLegacyLaunchAgent() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let plist = home.appendingPathComponent("Library/LaunchAgents/com.tsuixh.tokendance.plist")
+        guard fm.fileExists(atPath: plist.path),
+              let text = try? String(contentsOf: plist, encoding: .utf8),
+              text.contains("tokendance-server") else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = ["bootout", "gui/\(getuid())/com.tsuixh.tokendance"]
+        try? p.run()
+        p.waitUntilExit()
+        let backup = home.appendingPathComponent(".tokendance/backup")
+        try? fm.createDirectory(at: backup, withIntermediateDirectories: true)
+        let dest = backup.appendingPathComponent("com.tsuixh.tokendance.plist.disabled")
+        try? fm.removeItem(at: dest)
+        try? fm.moveItem(at: plist, to: dest)
+        NSLog("TokenDance: disabled legacy LaunchAgent at %@", plist.path)
     }
 
-    func ensureServerRunning() {
-        if let p = serverProc, p.isRunning { return }
-        let now = CACurrentMediaTime()
-        guard now - lastSpawnAttempt > 15 else { return }
-        lastSpawnAttempt = now
+    /// **只认应用包里那个**。以前的候选列表里还有 `~/.local/bin` 和 `/usr/local/bin`，
+    /// 那是个陷阱：用户（或开发期的 launchd）在那里留一个旧二进制，app 就会去用它，
+    /// 而版本对不上时界面只会安静地空掉。安装包自带服务端，"找不到"本身就是坏包。
+    func serverBinaryCandidates() -> [URL] {
+        if let u = Bundle.main.url(forResource: "tokendance-server", withExtension: nil) {
+            return [u]
+        }
+        return []
+    }
+
+    /// 问端口："你是谁？" —— 只有 `app` 与 `protocol` 都对上才算我们的服务。
+    func probeServer(port: Int, done: @escaping (Bool) -> Void) {
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/hello")!)
+        req.timeoutInterval = 1.2
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            var ok = false
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["app"] as? String) == "tokendance-server",
+               (obj["protocol"] as? Int) == Self.serverProtocol {
+                ok = true
+            }
+            DispatchQueue.main.async { done(ok) }
+        }.resume()
+    }
+
+    func waitForHello(port: Int, tries: Int, done: @escaping (Bool) -> Void) {
+        if tries <= 0 { done(false); return }
+        probeServer(port: port) { ok in
+            if ok { done(true); return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                self.waitForHello(port: port, tries: tries - 1, done: done)
+            }
+        }
+    }
+
+    /// 认下一个端口：之后所有请求（app + 页面链接）都用它。
+    func adoptServer(port: Int) {
+        serverPort = port
+        serverStarting = false
+        lastSpawnAttempt = CACurrentMediaTime()
+        if port == 8737 {
+            serverNote = nil
+        } else {
+            serverNote = L("本地服务在 \(port)（8737 被别的程序占着）",
+                           "Local service on \(port) (8737 is taken)")
+            NSLog("TokenDance: using port %d; 8737 is not ours", port)
+        }
+        statusItem.menu = buildMenu()
+        pollLive()
+    }
+
+    func spawnServer(on port: Int) -> Bool {
         guard let bin = serverBinaryCandidates().first(where: {
             FileManager.default.isExecutableFile(atPath: $0.path)
         }) else {
             statusItem.button?.title = L(" 未找到服务端", " no server")
-            return
+            return false
         }
         let p = Process()
         p.executableURL = bin
-        p.arguments = ["--port", "8737"]
+        p.arguments = ["--port", "\(port)"]
         // 名单（registry）默认走同一个服务：服务端自己的默认值是 127.0.0.1:8901，
         // 那在用户机器上不存在，于是"更新名单"永远失败。这里把它对齐到 telURL。
         p.environment = ProcessInfo.processInfo.environment
@@ -547,9 +624,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         do {
             try p.run()
             serverProc = p
+            return true
         } catch {
-            NSLog("TokenDance: could not start backend: \(error)")
+            NSLog("TokenDance: could not start backend on \(port): \(error)")
+            return false
         }
+    }
+
+    /// 先握手，再决定用哪个端口。顺序：
+    ///   ① 8737 上已经是我们这个协议的服务 → 直接用（正常情况）
+    ///   ② 不是（旧版本/别的程序/没人） → 在 8737 起自己的；起不来就 8738/8739/8740
+    /// **绝不**因为"端口有人应答"就信任它——那正是这次空页面的成因。
+    func ensureServerRunning() {
+        if let p = serverProc, p.isRunning { return }
+        if serverStarting { return }
+        let now = CACurrentMediaTime()
+        guard now - lastSpawnAttempt > 3 else { return }
+        lastSpawnAttempt = now
+        serverStarting = true
+
+        let ports = [8737, 8738, 8739, 8740]
+        func tryPort(_ i: Int) {
+            if i >= ports.count {
+                serverStarting = false
+                serverNote = L("没有可用端口（8737–8740 都被占用）",
+                               "No free port (8737–8740 are all taken)")
+                statusItem.menu = buildMenu()
+                return
+            }
+            let port = ports[i]
+            self.probeServer(port: port) { ok in
+                if ok { self.adoptServer(port: port); return }
+                guard self.spawnServer(on: port) else { tryPort(i + 1); return }
+                self.waitForHello(port: port, tries: 25) { good in
+                    if good {
+                        self.adoptServer(port: port)
+                    } else {
+                        self.serverProc?.terminate()
+                        self.serverProc = nil
+                        tryPort(i + 1)
+                    }
+                }
+            }
+        }
+        tryPort(0)
     }
 
     func pollLive() {
@@ -1087,7 +1205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         func addLine(_ s: String) { let it = NSMenuItem(title: s, action: nil, keyEquivalent: ""); it.isEnabled = false; menu.addItem(it) }
 
         if records.isEmpty {
-            addLine(L("⚠️ 未获取到数据（检查 8737 服务）", "⚠️ No data yet (check the 8737 service)"))
+            addLine(L("⚠️ 未获取到数据（本地服务 \(serverPort)）",
+                      "⚠️ No data yet (local service \(serverPort))"))
         } else {
             addLine(L("今天 · 全部 Agent", "Today · All Agents"))
             addLine(L("调用 \(agg.todayTotal[0]) 次 · 输入 \(fmt(agg.todayTotal[1])) · 输出 \(fmt(agg.todayTotal[2]))",
@@ -1110,6 +1229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
             }
         }
         menu.addItem(.separator())
+        if let note = serverNote {
+            let n = NSMenuItem(title: note, action: nil, keyEquivalent: "")
+            n.isEnabled = false
+            menu.addItem(n)
+        }
         let dash = NSMenuItem(title: L("打开完整仪表盘", "Open Full Dashboard"), action: #selector(openDashboard), keyEquivalent: "d")
         dash.target = self
         menu.addItem(dash)
@@ -2004,7 +2128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
 
     /// Opens (or reuses) the dashboard window, optionally on a sub-page.
     func showDashboard(path: String) {
-        let url = URL(string: "http://127.0.0.1:8737" + path)!
+        let url = URL(string: serverBase.absoluteString + path)!
         if let w = dashboardWindow { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -2033,7 +2157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
     /// offline and in the same window the dashboard uses.
     @objc func showAbout() {
         if let web = dashboardWeb, dashboardWindow != nil {
-            web.load(URLRequest(url: URL(string: "http://127.0.0.1:8737/about")!))
+            web.load(URLRequest(url: serverBase.appendingPathComponent("about")))
             dashboardWindow?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         } else {

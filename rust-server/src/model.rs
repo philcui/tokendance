@@ -10,6 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const CST_HOURS: i32 = 8;
 // in-memory hot window; SQLite keeps the full history
 pub(crate) const KEEP_DAYS: i64 = 365;
+
+/// Wire protocol between the pages, the menu-bar app and this server.
+///
+/// Bump this whenever a response shape changes in a way that an older or newer
+/// peer would misread **silently**. That is not hypothetical: for three weeks
+/// the 1.4.0 pages talked to a 2026-09-14 server because it happened to answer
+/// on 127.0.0.1:8737. It had no `records` field in `/api/sources` and no
+/// `/api/registry`, `/api/scan/*` or `/api/custom`, so the source filter, the
+/// supported list and the data-source page rendered as empty — with no error
+/// anywhere. "The port answers" is not the same as "this is our server".
+pub(crate) const PROTOCOL: u32 = 1;
+
 // mirrors the menubar app's agent list (index = agent id)
 pub(crate) const AGENT_NAMES: [&str; 10] = [
     // Gemini CLI was retired upstream (its users are pointed at Antigravity),

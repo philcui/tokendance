@@ -62,10 +62,12 @@ mkdir -p "$APP/Contents/Resources/vendor"
 cp vendor/*.js "$APP/Contents/Resources/vendor/"
 
 # The app is only a client: every number it shows comes from the local server,
-# and it starts that server itself when 127.0.0.1:8737 is not answering. Shipping
-# the binary inside the bundle is what makes the app self-contained, i.e. what
-# makes "double-click it and it works" true — without this it would fall back to
-# ~/.local/bin and refuse to start on a clean machine.
+# and it starts that server itself. Shipping the binary inside the bundle is what
+# makes the app self-contained. **There is deliberately no outside fallback any
+# more**: a stale `~/.local/bin/tokendance-server` shadowed the bundled one once,
+# answered on 8737 with an older API, and the pages rendered blank panels with no
+# error anywhere. The bundle is now the only source; if it is missing, the app
+# says so instead of silently using someone else's binary.
 echo "==> Bundling the local server..."
 SERVER_BIN="rust-server/target/release/tokendance-server"
 # Build it here rather than trusting whatever happens to sit in target/.
@@ -85,8 +87,7 @@ if [ -x "$SERVER_BIN" ]; then
   cp "$SERVER_BIN" "$APP/Contents/Resources/tokendance-server"
 else
   echo "    WARNING: $SERVER_BIN not built."
-  echo "    The app will still run, but only if a server is installed at"
-  echo "    ~/.local/bin/tokendance-server. Build it with:"
+  echo "    The bundle will be broken (the app has no fallback on purpose). Build it with:"
   echo "        cd rust-server && cargo build --release"
 fi
 

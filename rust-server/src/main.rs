@@ -202,14 +202,22 @@ async fn main() {
     // Bundled pages resolve in a fixed order: a user override in
     // ~/.tokendance/ wins, then the working directory (dev runs), then the
     // app bundle. Same order for every page — one helper, not three copies.
+    /// Pages carry `__PROTOCOL__` in a meta tag; it is filled in here, by the
+    /// server that is actually going to answer their requests. A stale server
+    /// (one that predates this substitution) ships the literal token, and the
+    /// page-side guard reads that as "mismatch" instead of rendering blank
+    /// panels and calling it "no data".
     fn read_page(name: &str) -> Vec<u8> {
         let home = std::env::var("HOME").unwrap_or_default();
-        std::fs::read(Path::new(&home).join(format!(".tokendance/{name}")))
+        let raw = std::fs::read(Path::new(&home).join(format!(".tokendance/{name}")))
             .or_else(|_| std::fs::read(name))
             .or_else(|_| {
                 std::fs::read(format!("/Applications/TokenDance.app/Contents/Resources/{name}"))
             })
-            .unwrap_or_else(|_| format!("<h1>TokenDance {name}</h1>").into_bytes())
+            .unwrap_or_else(|_| format!("<h1>TokenDance {name}</h1>").into_bytes());
+        String::from_utf8_lossy(&raw)
+            .replace("__PROTOCOL__", &PROTOCOL.to_string())
+            .into_bytes()
     }
     let dashboard = read_page("dashboard.html");
     let settings_html = read_page("settings.html");
@@ -392,6 +400,7 @@ async fn main() {
         .route("/api/scan/start", post(api_scan_start))
         .route("/api/scan/status", get(api_scan_status))
         .route("/api/settings", get(api_settings_get).post(api_settings_post))
+        .route("/api/hello", get(api_hello))
         .route("/settings", get(settings_page))
         .route("/about", get(about_page))
         .route("/sources", get(sources_page))
@@ -413,6 +422,21 @@ mod tests {
     use super::*;
     use rusqlite::params;
     use serde_json::json;
+
+    /// The handshake is what stops "something answers on the port" from being
+    /// mistaken for "our server answers on the port". If this endpoint ever
+    /// disappears or stops naming the protocol, both the app and the pages lose
+    /// their only way to detect a version mismatch.
+    #[tokio::test]
+    async fn hello_reports_identity_and_protocol() {
+        use axum::response::IntoResponse;
+        let res = api_hello().await.into_response();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["app"], "tokendance-server");
+        assert_eq!(v["protocol"], PROTOCOL);
+        assert!(v["pid"].as_u64().unwrap_or(0) > 0);
+    }
 
     fn rec(a: u8, m: &str, t: i64, i: i64, o: i64, c: i64, s: &str, p: &str) -> Record {
         Record { a, m: m.into(), t, i, o, c, s: s.into(), p: p.into() }

@@ -2,6 +2,36 @@
 <html lang="zh-CN" data-page-node-id="c91zZFQj74ma65DSWhKDB2">
 <head data-page-node-id="5KcnJTaZfjZQWuATYhCHQu">
 <meta charset="UTF-8" data-page-node-id="23NNDgHwyonE0eiUsOZBfN">
+<meta name="td-protocol" content="__PROTOCOL__">
+<script>
+/* 页面和本地服务必须说同一种协议。不一致时（最典型：8737 上跑着一个旧版本服务，
+   它没有 /api/hello，或者 protocol 不同），下面的表格和图表会成片空白——看着像
+   "没有数据"，其实是接口对不上。所以先开口，再渲染。 */
+(function(){
+  var meta = document.querySelector('meta[name="td-protocol"]');
+  var want = meta ? meta.content : '';
+  function banner(got, hint){
+    if (document.getElementById('td-proto-banner')) return;
+    var d = document.createElement('div');
+    d.id = 'td-proto-banner';
+    d.style.cssText = 'position:fixed;z-index:2147483647;left:0;right:0;top:0;padding:10px 16px;'+
+      'font:13px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;background:#7f1d1d;color:#fff;'+
+      'box-shadow:inset 0 -1px 0 rgba(255,255,255,.18)';
+    var zh = (navigator.language || '').toLowerCase().indexOf('zh') === 0;
+    d.textContent = zh
+      ? '本地服务版本不匹配：页面要协议 ' + want + '，服务是 ' + got + '。' + hint + ' 空白不是没有数据。'
+      : 'Local service mismatch: page needs protocol ' + want + ', service speaks ' + got + '. ' + hint +
+        ' Empty panels are not "no data".';
+    (function put(){ document.body ? document.body.appendChild(d) : setTimeout(put, 50); })();
+  }
+  if (!want || want.indexOf('__') === 0) return banner('未知', '服务端太旧，连页面都没替换过。');
+  fetch('/api/hello', {cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; })
+    .then(function(h){
+      if (!h || h.app !== 'tokendance-server') return banner('未知', '8737 端口上可能跑着另一个程序或旧版本。');
+      if (String(h.protocol) !== String(want)) return banner(h.protocol, '8737 端口上可能跑着旧版本。');
+    }).catch(function(){ banner('无响应', '本地服务没有响应。'); });
+})();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0" data-page-node-id="6Q5fHdT5dlLBYjAaryFcFD">
 <title>TokenDance · Token 用量仪表盘</title>
 <!-- inline so there is no /favicon.ico round-trip: the four pages used to 404 on it -->
