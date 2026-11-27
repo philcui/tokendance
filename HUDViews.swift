@@ -504,7 +504,7 @@ final class RadialHUDView: NSView {
     }
     /// Heat colour — pushed from animStep so both UIs share one palette.
     var color: NSColor = .white {
-        didSet { needsDisplay = true }
+        didSet { if !color.isEqual(oldValue) { needsDisplay = true } }
     }
     /// tokens/min — maps to ring revolutions per second.
     var burn: Double = 0

@@ -77,11 +77,13 @@ pub(crate) fn source_patterns() -> Vec<(u8, Vec<String>)> {
             v.push(format!("{h}/.qoder/logs/sessions/**/*.jsonl"));
             v
         }),
-        // Antigravity (Google's successor to Gemini CLI): one SQLite database
-        // per conversation under ~/.gemini/antigravity/. These are databases,
-        // not transcripts, so they are read by `tick_antigravity` rather than
-        // line-parsed — the pattern is here so the UI can *detect* them.
-        (9, vec![format!("{h}/.gemini/antigravity/conversations/*.db")]),
+        // Antigravity: structured JSONL transcripts under
+        // ~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl.
+        // Match only `transcript.jsonl` (never `transcript_full.jsonl` next to it,
+        // which carries the same steps and would double-count every call; and never
+        // `conversations/*.db`, which are binary SQLite files that never end in '\n'
+        // and used to make tick() re-scan 1.6 GB of binary bytes every second).
+        (9, vec![format!("{h}/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl")]),
     ]
 }
 
@@ -98,10 +100,12 @@ pub(crate) fn enumerate_files() -> Vec<(u8, Vec<PathBuf>)> {
         .collect();
     // User-added sources ride the same pipeline: their patterns are globbed here
     // and their lines are parsed by `custom_line()` (agent ids ≥ 10).
-    for c in load_custom().sources.iter().filter(|c| c.enabled) {
+    let custom = load_custom();
+    for (i, c) in custom.sources.iter().enumerate() {
+        if !c.enabled { continue; }
         let pats = expand_tilde(&c.path);
         let files: Vec<PathBuf> = glob::glob(&pats).into_iter().flatten().filter_map(Result::ok).collect();
-        all.push((c.agent_id(), files));
+        all.push((10 + i as u8, files));
     }
     all
 }
@@ -127,6 +131,9 @@ pub(crate) fn tick(
     let mut dirty: Vec<(String, u8, u64)> = Vec::new();
     let mut roots_changed: Vec<(String, String)> = Vec::new();
     let mut max_mtime_ms = 0i64;
+    // Loaded at most once per tick, and *only* when an Antigravity transcript
+    // with new bytes belongs to a conversation not yet cached in `meta`.
+    let mut ag_loaded = false;
     for (agent, paths) in enumerate_files() {
         for fp in paths {
             let Ok(md) = std::fs::metadata(&fp) else { continue };
@@ -142,6 +149,20 @@ pub(crate) fn tick(
             let mut off = st.off;
             if size == off {
                 continue;
+            }
+            if agent == 9 && !ag_loaded {
+                if let Some(cid) = antigravity_conv_id(&fp) {
+                    if !meta.contains_key(&format!("9|{cid}")) {
+                        ag_loaded = true;
+                        for (id, proj) in load_antigravity_projects() {
+                            meta.entry(format!("9|{id}")).or_insert_with(|| CodexMeta {
+                                cwd: Some(proj),
+                                model: None,
+                                provider: None,
+                            });
+                        }
+                    }
+                }
             }
             if size < off {
                 off = 0; // truncated / rewritten
@@ -193,6 +214,7 @@ pub(crate) fn tick(
                                 // parser, so the project stayed the escaped
                                 // directory name (`--Users-alice-proj--`).
                                 5 => find(bline, b"\"usage\"") || find(bline, b"\"cwd\""),   // pi
+                                9 => find(bline, b"\"input_tokens\"") || find(bline, b"\"output_tokens\""), // Antigravity
                                 // User-added sources are small and their keys are
                                 // unknown by definition (`input`/`output` need not
                                 // appear next to the word "usage"), so they get no
@@ -217,7 +239,8 @@ pub(crate) fn tick(
                                 }
                                 if rec.t > 0 && !is_noise(&rec) {
                                     // dedup re-appended / tree-branch messages by (file, message id)
-                                    if matches!(agent, 3 | 4 | 6 | 7) {
+                                    // 3=Qwen, 5=pi (tree branches), 6=Kimi, 7=iFlow
+                                    if matches!(agent, 3 | 5 | 6 | 7) {
                                         let mid = d.get("id").and_then(Value::as_str).unwrap_or("");
                                         if !mid.is_empty() {
                                             let ids = seen.entry(key.clone()).or_default();

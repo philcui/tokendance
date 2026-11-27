@@ -115,39 +115,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
     static func gaitFrame(_ gait: Gait, _ phase: Int) -> NSImage {
         let steps = gait == .bike ? 24 : 12
         let t = Double(phase) / Double(steps) * 2 * Double.pi
-        let img = NSImage(size: NSSize(width: 30, height: 16))
-        img.lockFocus()
-        NSColor.black.setFill(); NSColor.black.setStroke()
-        switch gait {
-        case .run: drawRunner(t)
-        case .bike: drawBiker(t)
+        // 32×18 pt fits cleanly inside the 24 pt macOS menu bar and gives the
+        // cycling cat enough vertical headroom so its head and ears are never
+        // clipped (the old 30×16 canvas cut off y > 16, slicing the ears off).
+        // Drawing handler keeps strokes crisp at any backing scale (1x / 2x).
+        let img = NSImage(size: NSSize(width: 32, height: 18), flipped: false) { _ in
+            NSColor.black.setFill(); NSColor.black.setStroke()
+            switch gait {
+            case .run: drawRunner(t)
+            case .bike: drawBiker(t)
+            }
+            return true
         }
-        img.unlockFocus()
         img.isTemplate = true
         return img
     }
 
     // running cat — gallop gait, smooth sine legs across 12 phases
     private static func drawRunner(_ t: Double) {
-        let o: Double = 4
+        let o: Double = 5.0
+        let dy: Double = 1.0
         let c = NSColor.black
         c.setFill(); c.setStroke()
-        NSBezierPath(roundedRect: NSRect(x: o+3, y: 5.5, width: 12, height: 5.5),
+        NSBezierPath(roundedRect: NSRect(x: o+3, y: dy+5.5, width: 12, height: 5.5),
                      xRadius: 2.7, yRadius: 2.7).fill()
-        NSBezierPath(ovalIn: NSRect(x: o+14, y: 7.5, width: 5.5, height: 5.5)).fill()
+        NSBezierPath(ovalIn: NSRect(x: o+14, y: dy+7.5, width: 5.5, height: 5.5)).fill()
         for ex in [o+15.2, o+17.2] {
             let ear = NSBezierPath()
-            ear.move(to: NSPoint(x: ex, y: 12.4))
-            ear.line(to: NSPoint(x: ex + 0.8, y: 14.6))
-            ear.line(to: NSPoint(x: ex + 1.6, y: 12.4))
+            ear.move(to: NSPoint(x: ex, y: dy+12.4))
+            ear.line(to: NSPoint(x: ex + 0.8, y: dy+14.6))
+            ear.line(to: NSPoint(x: ex + 1.6, y: dy+12.4))
             ear.close()
             ear.fill()
         }
         let tail = NSBezierPath()
-        tail.move(to: NSPoint(x: o+3.2, y: 9.5))
-        tail.curve(to: NSPoint(x: o+0.8, y: 14.2),
-                   controlPoint1: NSPoint(x: o+1.2, y: 9.5),
-                   controlPoint2: NSPoint(x: o+0.6, y: 12))
+        tail.move(to: NSPoint(x: o+3.2, y: dy+9.5))
+        tail.curve(to: NSPoint(x: o+0.8, y: dy+14.2),
+                   controlPoint1: NSPoint(x: o+1.2, y: dy+9.5),
+                   controlPoint2: NSPoint(x: o+0.6, y: dy+12))
         tail.lineWidth = 1.3
         tail.lineCapStyle = .round
         tail.stroke()
@@ -157,110 +162,208 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         legs.lineCapStyle = .round
         for (i, x0) in legsX.enumerated() {
             let dx = sin(t + (i < 2 ? .pi : 0)) * 1.6
-            legs.move(to: NSPoint(x: x0, y: 6.2))
-            legs.line(to: NSPoint(x: x0 + dx, y: 1.4))
+            legs.move(to: NSPoint(x: x0, y: dy+6.2))
+            legs.line(to: NSPoint(x: x0 + dx, y: dy+1.4))
         }
         legs.stroke()
     }
 
-    // cat riding a bike — redesigned for smoothness:
-    //   wheels: tire ring + 3 spokes + valve dot, continuous rotation
-    //   crank: pedals on a rotating circle, legs follow via 2-bone IK
-    //     (hip -> knee -> pedal, knee from circle-circle intersection)
-    //   body: subtle bob at crank frequency (torso, head, ears ride together)
+    // cat riding a bicycle (32×18 pt):
+    //   wheels: clean open tire rings + thin clockwise-rotating spokes + hub dot
+    //   frame:  real diamond city-bike frame (lighter stroke weight so the cat
+    //           reads clearly as the silhouette hero, with open air under its
+    //           belly and chin)
+    //   cat:    plump leaning torso, wagging S-curved tail, round head + crisp
+    //           pointy ears (all safely inside y <= 17.6), paw on handlebar, and
+    //           forward-bending 2-bone IK pedaling legs with depth separation
     private static func drawBiker(_ t: Double) {
         let c = NSColor.black
-        c.setStroke()
-        let rearX = 6.0, frontX = 23.0, rearY = 4.4, frontY = 4.4
-        let bbX = 14.5, bbY = 6.0            // bottom bracket (crank center)
-        let crankR = 2.1
-        let body = NSBezierPath()
-        body.lineWidth = 1.4
-        body.lineCapStyle = .round
-        for (cx, cy) in [(rearX, rearY), (frontX, frontY)] {  // wheels
-            body.append(NSBezierPath(ovalIn: NSRect(x: cx-3.4, y: cy-3.4, width: 6.8, height: 6.8)))
+        let rearX = 6.0, frontX = 25.5, wheelY = 4.7, wheelR = 3.7
+        let bbX = 14.5, bbY = 4.4
+        let seatX = 11.2, seatY = 8.6
+        let headTopX = 21.8, headTopY = 9.7
+        let headBotX = 22.6, headBotY = 8.4
+        let barGripX = 20.6, barGripY = 11.2
+        let crankR = 1.9
+
+        // 1) Wheels: bold tire rings + delicate rotating spokes + hub dots
+        c.setStroke(); c.setFill()
+        let tires = NSBezierPath()
+        tires.lineWidth = 1.2
+        for cx in [rearX, frontX] {
+            tires.append(NSBezierPath(ovalIn: NSRect(x: cx - wheelR, y: wheelY - wheelR,
+                                                     width: wheelR * 2, height: wheelR * 2)))
+        }
+        tires.stroke()
+
+        let spokes = NSBezierPath()
+        spokes.lineWidth = 0.55
+        spokes.lineCapStyle = .round
+        for cx in [rearX, frontX] {
             for k in 0..<3 {
-                let a = t + Double(k) * 2.094
-                line(body, cx, cy, cx + 2.7*cos(a), cy + 2.7*sin(a))
+                // negative angle = clockwise spin for rightward travel
+                let a = -t + Double(k) * (2.0 * .pi / 3.0)
+                line(spokes, cx, wheelY, cx + (wheelR - 0.55) * cos(a), wheelY + (wheelR - 0.55) * sin(a))
             }
-            // valve dot just outside the spokes for readable rotation
-            let va = t * 1.0 + 0.7
-            NSBezierPath(ovalIn: NSRect(x: cx + 2.2*cos(va) - 0.4, y: cy + 2.2*sin(va) - 0.4,
-                                        width: 0.8, height: 0.8)).fill()
+            NSBezierPath(ovalIn: NSRect(x: cx - 0.65, y: wheelY - 0.65, width: 1.3, height: 1.3)).fill()
         }
-        line(body, rearX, rearY, bbX, bbY)   // chainstay
-        line(body, bbX, bbY, frontX, frontY) // down tube
-        line(body, 11, 10.2, bbX, bbY)       // seat tube
-        line(body, bbX, bbY, 20, 10.6)       // top tube
-        line(body, 20, 10.6, frontX, frontY) // fork
-        line(body, 9.8, 10.6, 12.2, 10.6)    // saddle
-        line(body, 19, 11.4, 21.4, 10.9)     // handlebar
-        body.stroke()
-        let bob = sin(t * 2.0) * 0.22        // one bob per pedal stroke
-        let hip = NSPoint(x: 11, y: 10.2 + bob)
-        let shoulder = NSPoint(x: 17.6, y: 13.2 + bob)
-        let rider = NSBezierPath()           // torso
-        rider.lineWidth = 1.6
-        rider.lineCapStyle = .round
-        rider.move(to: hip)
-        rider.line(to: shoulder)
-        rider.stroke()
-        NSBezierPath(ovalIn: NSRect(x: 17.2, y: 13.4 + bob, width: 3.4, height: 3.2)).fill()  // head
-        for ex in [17.4, 18.6] {             // ears
-            let ear = NSBezierPath()
-            ear.move(to: NSPoint(x: ex, y: 16.4 + bob))
-            ear.line(to: NSPoint(x: ex+0.5, y: 17.6 + bob))
-            ear.line(to: NSPoint(x: ex+1.0, y: 16.4 + bob))
-            ear.close()
-            ear.fill()
-        }
+        c.withAlphaComponent(0.65).setStroke()
+        spokes.stroke()
+
+        // 2) Diamond bicycle frame + fork + handlebar + saddle
+        c.setStroke(); c.setFill()
+        let frame = NSBezierPath()
+        frame.lineWidth = 0.9
+        frame.lineCapStyle = .round
+        frame.lineJoinStyle = .round
+        line(frame, rearX, wheelY, bbX, bbY)              // chainstay
+        line(frame, rearX, wheelY, seatX, seatY)          // seatstay
+        line(frame, bbX, bbY, seatX, seatY)               // seat tube
+        line(frame, seatX, seatY, headTopX, headTopY)     // top tube
+        line(frame, bbX, bbY, headBotX, headBotY)         // down tube
+        line(frame, headTopX, headTopY, frontX, wheelY)   // front fork
+        frame.move(to: NSPoint(x: headTopX, y: headTopY))
+        frame.line(to: NSPoint(x: headTopX - 0.4, y: barGripY))
+        frame.line(to: NSPoint(x: barGripX - 0.6, y: barGripY))
+        frame.stroke()
+
+        let saddle = NSBezierPath()
+        saddle.lineWidth = 1.2
+        saddle.lineCapStyle = .round
+        line(saddle, seatX - 1.5, seatY + 0.5, seatX + 1.2, seatY + 0.5)
+        saddle.stroke()
+
+        NSBezierPath(ovalIn: NSRect(x: bbX - 0.85, y: bbY - 0.85, width: 1.7, height: 1.7)).fill()
+
+        // 3) Far pedaling leg (softer tone for depth)
+        let bob = sin(t * 2.0) * 0.20
+        let hip = NSPoint(x: seatX + 0.1, y: seatY + 1.2 + bob)
+
+        let farAngle = -t + Double.pi
+        let farFoot = NSPoint(x: bbX + crankR * cos(farAngle), y: bbY + crankR * sin(farAngle))
+        let farKnee = ikKnee(hip, farFoot, thigh: 3.7, shin: 3.9, forward: true)
+        c.withAlphaComponent(0.45).setStroke()
+        let farLeg = NSBezierPath()
+        farLeg.lineWidth = 1.1
+        farLeg.lineCapStyle = .round
+        farLeg.lineJoinStyle = .round
+        farLeg.move(to: hip)
+        farLeg.line(to: farKnee)
+        farLeg.line(to: farFoot)
+        farLeg.stroke()
+
+        // 4) Cat rider: wagging tail, plump body, round head, pointy ears, paw on bar
+        c.setFill(); c.setStroke()
+
+        let wag = sin(t * 2.0 + 0.5) * 0.55
+        let tail = NSBezierPath()
+        tail.lineWidth = 1.2
+        tail.lineCapStyle = .round
+        tail.move(to: NSPoint(x: seatX - 0.9, y: seatY + 1.5 + bob))
+        tail.curve(to: NSPoint(x: 4.8, y: 14.3 + wag),
+                   controlPoint1: NSPoint(x: 7.4, y: 9.8 + bob),
+                   controlPoint2: NSPoint(x: 6.8, y: 13.5 + wag * 0.4))
+        tail.stroke()
+
+        let shoulder = NSPoint(x: 15.0, y: 12.9 + bob)
+        let torso = NSBezierPath()
+        torso.lineWidth = 3.4
+        torso.lineCapStyle = .round
+        torso.move(to: NSPoint(x: seatX + 0.1, y: seatY + 1.6 + bob))
+        torso.line(to: shoulder)
+        torso.stroke()
+
+        let headCX = 17.3, headCY = 14.1 + bob
+        let headW = 4.6, headH = 4.0
+        NSBezierPath(ovalIn: NSRect(x: headCX - headW / 2, y: headCY - headH / 2,
+                                    width: headW, height: headH)).fill()
+
+        let leftEar = NSBezierPath()
+        leftEar.move(to: NSPoint(x: headCX - 1.9, y: headCY + 1.0))
+        leftEar.line(to: NSPoint(x: headCX - 1.3, y: headCY + 3.3))
+        leftEar.line(to: NSPoint(x: headCX - 0.1, y: headCY + 1.6))
+        leftEar.close()
+        leftEar.fill()
+
+        let rightEar = NSBezierPath()
+        rightEar.move(to: NSPoint(x: headCX + 0.1, y: headCY + 1.6))
+        rightEar.line(to: NSPoint(x: headCX + 1.15, y: headCY + 3.3))
+        rightEar.line(to: NSPoint(x: headCX + 1.85, y: headCY + 1.0))
+        rightEar.close()
+        rightEar.fill()
+
         let arm = NSBezierPath()
-        arm.lineWidth = 1.2
+        arm.lineWidth = 1.25
         arm.lineCapStyle = .round
-        arm.move(to: NSPoint(x: shoulder.x - 0.2, y: shoulder.y - 0.2))
-        arm.line(to: NSPoint(x: 20.2, y: 11.0))
+        arm.lineJoinStyle = .round
+        arm.move(to: NSPoint(x: shoulder.x + 0.5, y: shoulder.y - 0.4))
+        arm.line(to: NSPoint(x: 17.9, y: 11.4 + bob * 0.4))
+        arm.line(to: NSPoint(x: barGripX, y: barGripY))
         arm.stroke()
-        for dt in [0.0, Double.pi] {         // pedaling legs, 2-bone IK
-            let px = bbX + crankR*cos(t+dt), py = bbY + crankR*sin(t+dt)
-            let knee = ikKnee(hip, NSPoint(x: px, y: py), thigh: 3.4, shin: 3.6, forward: true)
-            let leg = NSBezierPath()
-            leg.lineWidth = 1.3
-            leg.lineCapStyle = .round
-            leg.move(to: hip)
-            leg.line(to: knee)
-            leg.line(to: NSPoint(x: px, y: py))
-            leg.stroke()
-        }
-        // crank arm (rear pedal only, the front one is hidden by the leg)
+
+        // 5) Near pedaling leg + crank arm (bold foreground)
+        let nearAngle = -t
+        let nearFoot = NSPoint(x: bbX + crankR * cos(nearAngle), y: bbY + crankR * sin(nearAngle))
+        let nearKnee = ikKnee(hip, nearFoot, thigh: 3.7, shin: 3.9, forward: true)
+        let nearLeg = NSBezierPath()
+        nearLeg.lineWidth = 1.35
+        nearLeg.lineCapStyle = .round
+        nearLeg.lineJoinStyle = .round
+        nearLeg.move(to: hip)
+        nearLeg.line(to: nearKnee)
+        nearLeg.line(to: nearFoot)
+        nearLeg.stroke()
+
         let crank = NSBezierPath()
-        crank.lineWidth = 1.1
+        crank.lineWidth = 0.95
         crank.lineCapStyle = .round
-        line(crank, bbX, bbY, bbX + crankR*cos(t), bbY + crankR*sin(t))
+        line(crank, bbX, bbY, nearFoot.x, nearFoot.y)
         crank.stroke()
     }
 
     // two-bone IK: knee position where thigh and shin meet the pedal,
-    // bent forward (toward the front wheel)
+    // bent forward (toward the front wheel). In y-up coords with foot below-right
+    // of hip (dx > 0, dy < 0), (-dy, dx) points up-right (forward), so forward = +1.
     private static func ikKnee(_ hip: NSPoint, _ foot: NSPoint, thigh: Double, shin: Double, forward: Bool) -> NSPoint {
         let dx = foot.x - hip.x, dy = foot.y - hip.y
         var d = sqrt(dx*dx + dy*dy)
-        let maxReach = thigh + shin - 0.05
+        let maxReach = thigh + shin - 0.1
         if d > maxReach { d = maxReach }
         if d < 0.3 { d = 0.3 }
         let a = (thigh*thigh - shin*shin + d*d) / (2*d)
         let h = sqrt(max(thigh*thigh - a*a, 0))
         let mx = hip.x + a*dx/d, my = hip.y + a*dy/d
-        let sgn: Double = forward ? -1 : 1   // perpendicular side; y-up flips it
+        let sgn: Double = forward ? 1 : -1
         return NSPoint(x: mx + sgn*h*(-dy)/d, y: my + sgn*h*dx/d)
     }
 
+    private static let reopenNotification = Notification.Name("com.tokendance.reopen")
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例保护：同一个 bundle id 已经有实例在跑（例如同时存在 /Applications 与
+        // build/ 里的两个包）时，唤醒已有实例并立刻退出自己，不再拉起第二个托盘图标和悬浮窗。
+        if let bid = Bundle.main.bundleIdentifier {
+            let me = ProcessInfo.processInfo.processIdentifier
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .filter { $0.processIdentifier != me && !$0.isTerminated }
+            if let existing = others.first {
+                DistributedNotificationCenter.default().post(name: Self.reopenNotification, object: bid)
+                existing.activate(options: [.activateIgnoringOtherApps])
+                NSApp.terminate(nil)
+                return
+            }
+            DistributedNotificationCenter.default().addObserver(
+                forName: Self.reopenNotification, object: bid, queue: .main
+            ) { [weak self] _ in
+                self?.showHUD()
+                if self?.dashboardWindow?.isVisible != true { self?.openDashboard() }
+            }
+        }
         installMainMenu()
         // 先清掉开发期可能留下的 LaunchAgent（它会用 KeepAlive 一直占着
-        // 8737 跑一个旧二进制），再握手选端口。
+        // 8737 跑一个旧二进制），再初始化状态栏并握手选端口。
         disableLegacyLaunchAgent()
-        ensureServerRunning()
-        statusItem = NSStatusBar.system.statusItem(withLength: 34)  // icon-only:
+        statusItem = NSStatusBar.system.statusItem(withLength: 36)  // icon-only (32×18 + 2pt padding):
         // the menu bar on this machine is packed; anything wider gets evicted
         // to the overflow slot (screen far-left, hidden under app menus)
         if let btn = statusItem.button {
@@ -268,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
             btn.imagePosition = .imageOnly
         }
         statusItem.menu = buildMenu()
+        ensureServerRunning()
         refresh()
         Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -389,7 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         // how fast the ring turns, and how long ago the last record landed sets
         // whether it turns at all
         if hudDocked, let side = hudSide {
-            side.color = c
+            if !side.color.isEqual(c) { side.color = c }
             side.burn = lastB60
             // the server's figure is the age at the moment it answered; carry it
             // forward locally so the ring keeps winding down between polls
@@ -415,7 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         if animAccum >= frameInterval {
             animAccum = 0
             frameIdx = (frameIdx + 1) % frames.count
-            let img = frames[frameIdx]
+            let img = menuBarImage(frames[frameIdx])
             if statusItem.button?.image !== img { statusItem.button?.image = img }
         }
     }
@@ -520,28 +624,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
     /// loop by the 1 s poll.
     var lastSpawnAttempt: TimeInterval = 0
 
-    /// 开发期（1.4.0 之前）留下过一个 LaunchAgent：登录时以 KeepAlive 跑
-    /// `~/.local/bin/tokendance-server`，于是它会永远占着 8737，新版本 app 的页面
-    /// 就在跟旧协议说话。只处理**我们自己的那个 label**，且 plist 内容必须提到
-    /// tokendance-server；停掉后挪进 `~/.tokendance/backup/`，随时能拿回来。
+    /// 开发期（1.4.0 之前）留下过旧的 LaunchAgent（`com.tsuixh.tokendance` /
+    /// `com.tsuixh.token-usage`）：登录时以 KeepAlive 跑 `~/.local/bin/tokendance-server`，
+    /// 会一直占着 8737 或在登录项里反复报错。只处理**我们自己的这两个 label**，且 plist
+    /// 内容必须提到 tokendance-server；停掉后挪进 `~/.tokendance/backup/`，随时能拿回来。
     func disableLegacyLaunchAgent() {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
-        let plist = home.appendingPathComponent("Library/LaunchAgents/com.tsuixh.tokendance.plist")
-        guard fm.fileExists(atPath: plist.path),
-              let text = try? String(contentsOf: plist, encoding: .utf8),
-              text.contains("tokendance-server") else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["bootout", "gui/\(getuid())/com.tsuixh.tokendance"]
-        try? p.run()
-        p.waitUntilExit()
-        let backup = home.appendingPathComponent(".tokendance/backup")
-        try? fm.createDirectory(at: backup, withIntermediateDirectories: true)
-        let dest = backup.appendingPathComponent("com.tsuixh.tokendance.plist.disabled")
-        try? fm.removeItem(at: dest)
-        try? fm.moveItem(at: plist, to: dest)
-        NSLog("TokenDance: disabled legacy LaunchAgent at %@", plist.path)
+        for label in ["com.tsuixh.tokendance", "com.tsuixh.token-usage"] {
+            let plist = home.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+            guard fm.fileExists(atPath: plist.path),
+                  let text = try? String(contentsOf: plist, encoding: .utf8),
+                  text.contains("tokendance-server") else { continue }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            p.arguments = ["bootout", "gui/\(getuid())/\(label)"]
+            try? p.run()
+            p.waitUntilExit()
+            let backup = home.appendingPathComponent(".tokendance/backup")
+            try? fm.createDirectory(at: backup, withIntermediateDirectories: true)
+            let dest = backup.appendingPathComponent("\(label).plist.disabled")
+            try? fm.removeItem(at: dest)
+            try? fm.moveItem(at: plist, to: dest)
+            NSLog("TokenDance: disabled legacy LaunchAgent at %@", plist.path)
+        }
     }
 
     /// **只认应用包里那个**。以前的候选列表里还有 `~/.local/bin` 和 `/usr/local/bin`，
@@ -573,8 +679,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
 
     func waitForHello(port: Int, tries: Int, done: @escaping (Bool) -> Void) {
         if tries <= 0 { done(false); return }
+        // 子进程已经退出（例如端口被占用导致 bind 失败）：立刻放弃这个端口，不再干等。
+        if let p = serverProc, !p.isRunning { done(false); return }
         probeServer(port: port) { ok in
             if ok { done(true); return }
+            if let p = self.serverProc, !p.isRunning { done(false); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 self.waitForHello(port: port, tries: tries - 1, done: done)
             }
@@ -595,6 +704,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         }
         statusItem.menu = buildMenu()
         pollLive()
+        refresh()
+        if let w = dashboardWindow, w.isVisible, let web = dashboardWeb,
+           web.url == nil || web.url?.port != port || (web.title ?? "").isEmpty {
+            web.load(URLRequest(url: serverBase))
+        }
     }
 
     func spawnServer(on port: Int) -> Bool {
@@ -612,10 +726,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         p.environment = ProcessInfo.processInfo.environment
             .merging(["TOKENDANCE_REGISTRY_URL": telURL() + "/registry.json"]) { _, new in new }
         // Append to the server's own log rather than discarding it: a backend
-        // that refuses to start is otherwise invisible.
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        // that refuses to start is otherwise invisible. (createFile overwrites
+        // an existing file, so only create it when missing.)
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
         let logURL = home.appendingPathComponent(".tokendance/server.log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        try? fm.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil)
+        }
         if let fh = try? FileHandle(forWritingTo: logURL) {
             fh.seekToEndOfFile()
             p.standardOutput = fh
@@ -656,7 +775,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
             self.probeServer(port: port) { ok in
                 if ok { self.adoptServer(port: port); return }
                 guard self.spawnServer(on: port) else { tryPort(i + 1); return }
-                self.waitForHello(port: port, tries: 25) { good in
+                // 服务端若 bind 失败会立刻退出（waitForHello 会在 0.2s 内察觉并换端口）；
+                // 仍在跑就给足 15s（例如大库迁移或冷盘加载），绝不在半途把它杀掉。
+                self.waitForHello(port: port, tries: 75) { good in
                     if good {
                         self.adoptServer(port: port)
                     } else {
@@ -956,8 +1077,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         let ext = (b60 > 0 && ago < 20) ? Double(b60) / 60.0 * ago : 0
         // safeInt, not `Int(ext)`: `Int(_:)` from a Double traps on NaN, ±inf and
         // anything past Int.max, and `ext` is derived from a number off the wire.
-        hudEst?.stringValue = ext >= 1 ? L("＋估算 ", "+est ") + fmtGrouped(safeInt(ext)) : ""
-        hudEst?.isHidden = hudCompact || ext < 1
+        let estText = ext >= 1 ? L("＋估算 ", "+est ") + fmtGrouped(safeInt(ext)) : ""
+        if hudEst?.stringValue != estText { hudEst?.stringValue = estText }
+        let estHidden = hudCompact || ext < 1
+        if hudEst?.isHidden != estHidden { hudEst?.isHidden = estHidden }
         let heat = updateHeat(b60)
         lastHeat = heat
         lastBurst = b10 > 0 && b60 > 0
@@ -966,26 +1089,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
         // never set them directly here or they hard-switch every second
 
         let burst = b10 > 0 && b60 > 0
+        let statusText: String
         if burst {
             // 只留"每分钟烧多少"这一个速率。这里原来还挂着 `· 10s N`（最近 10 秒的
             // 用量），用户看不懂也不需要用——它跟 `/min` 表达的是同一件事的两个时间窗，
             // 而且这一行本身是挂件宽度的主要来源（STATUS 56）。`b10` 仍然参与
             // `lastBurst`（决定跑步小人的冲刺动作），只是不再上屏。
-            hudStatus?.stringValue = L("🔥 燃烧中 · \(active) agent · \(fmtGrouped(b60))/min",
-                                       "🔥 Burning · \(active) agents · \(fmtGrouped(b60))/min")
+            statusText = L("🔥 燃烧中 · \(active) agent · \(fmtGrouped(b60))/min",
+                           "🔥 Burning · \(active) agents · \(fmtGrouped(b60))/min")
         } else if !sawActivity {
             // The one state where the useful thing to say is what to do next.
-            hudStatus?.stringValue = L("还没有数据 · 运行 AI 编码工具后自动出现",
-                                       "No data yet · appears once an AI tool runs")
+            statusText = L("还没有数据 · 运行 AI 编码工具后自动出现",
+                           "No data yet · appears once an AI tool runs")
         } else if ago < 3600 {
-            hudStatus?.stringValue = String(format: L("冷却中 · 最后活动 %.0f 秒前", "Cooling · last active %.0fs ago"), ago)
+            statusText = String(format: L("冷却中 · 最后活动 %.0f 秒前", "Cooling · last active %.0fs ago"), ago)
         } else {
-            hudStatus?.stringValue = L("待机 · 今日无活动", "Idle · no activity today")
+            statusText = L("待机 · 今日无活动", "Idle · no activity today")
         }
+        if hudStatus?.stringValue != statusText { hudStatus?.stringValue = statusText }
         // status text color & bar easing happen in animStep (frame-level)
 
-        hudRate?.stringValue = L("今日命中率 \(rate(tc, ti)) · 燃烧 \(fmt(b60))/min",
-                                 "Hit rate \(rate(tc, ti)) · burn \(fmt(b60))/min")
+        let rateText = L("今日命中率 \(rate(tc, ti)) · 燃烧 \(fmt(b60))/min",
+                         "Hit rate \(rate(tc, ti)) · burn \(fmt(b60))/min")
+        if hudRate?.stringValue != rateText { hudRate?.stringValue = rateText }
         // top-3 agents by today's input tokens; rows re-bound in place
         let ranking = agentNames.indices
             .filter { todayPerAgent[$0][1] > 0 }
@@ -2128,8 +2254,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
 
     /// Opens (or reuses) the dashboard window, optionally on a sub-page.
     func showDashboard(path: String) {
+        ensureServerRunning()
         let url = URL(string: serverBase.absoluteString + path)!
-        if let w = dashboardWindow { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
+        if let w = dashboardWindow {
+            if let web = dashboardWeb,
+               web.url == nil || web.url?.port != serverPort || (web.title ?? "").isEmpty {
+                web.load(URLRequest(url: url))
+            }
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)

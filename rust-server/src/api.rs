@@ -396,11 +396,6 @@ pub(crate) async fn api_sources(State(sh): State<Shared>) -> impl IntoResponse {
     let home = std::env::var("HOME").unwrap_or_default();
     let short = |p: &str| p.strip_prefix(&home).map(|r| format!("~{r}")).unwrap_or_else(|| p.to_string());
     let patterns = source_patterns();
-    // Antigravity keeps one SQLite database per conversation instead of
-    // transcripts, so its counts come from that directory rather than from the
-    // line reader's bookkeeping. `parseable: false` is deliberate — the numbers
-    // are reported as candidates, not counted (see `antigravity_peek`).
-    let ag = antigravity_peek();
     let mut sources: Vec<Value> = AGENT_NAMES
         .iter()
         .enumerate()
@@ -420,20 +415,6 @@ pub(crate) async fn api_sources(State(sh): State<Shared>) -> impl IntoResponse {
                 "patterns": pats.iter().map(|p| short(p)).collect::<Vec<_>>(),
                 "bases": bases,
             });
-            if i == AGENT_NAMES.len() - 1 {
-                v["files"] = ag["files"].clone();
-                v["bytes"] = ag["bytes"].clone();
-                v["parseable"] = json!(false);
-                v["generations"] = ag["generations"].clone();
-                v["candidate"] = ag["candidate"].clone();
-                v["newest"] = ag["newest"].clone();
-                if let Some(o) = v.as_object_mut() {
-                    o.insert("bases".into(), json!([{
-                        "path": short(&format!("{home}/.gemini/antigravity/conversations")),
-                        "exists": std::path::Path::new(&format!("{home}/.gemini/antigravity/conversations")).exists(),
-                    }]));
-                }
-            }
             // OpenCode keeps everything in one SQLite database rather than
             // transcripts, so `source_patterns()` has nothing to offer and the
             // page printed "no data" next to a source that was plainly working.
@@ -712,8 +693,6 @@ pub(crate) async fn api_custom_discover(State(sh): State<Shared>) -> impl IntoRe
         .collect();
     if !added.is_empty() {
         reset_custom_rows(&sh.0);
-        let mut fs = lock(&sh.0.files_state);
-        fs.retain(|_, st| st.agent < 10);
     }
     json_ok(json!({"ok": true, "added": added, "report": rows, "timed_out": timed_out}))
 }
@@ -780,7 +759,6 @@ pub(crate) async fn api_custom_add_by_name(State(sh): State<Shared>, Json(v): Js
         return json_ok(json!({"ok": false, "error": format!("cannot write config: {e}")}));
     }
     reset_custom_rows(&sh.0);
-    { let mut fs = lock(&sh.0.files_state); fs.retain(|_, st| st.agent < 10); }
     json_ok(json!({"ok": true, "id": id, "added": {"name": name, "path": stored_path,
                    "found": short_home(&path),
                    "parsed_lines": best.get("parsed_lines"), "sample": best.get("sample"),
@@ -800,6 +778,11 @@ pub(crate) fn reset_custom_rows(sh: &AppState) {
         let mut recs = lock(&sh.records);
         recs.retain(|r| r.a < 10);
     }
+    {
+        let mut fs = lock(&sh.files_state);
+        fs.retain(|_, st| st.agent < 10);
+    }
+    sh.fs_gen.fetch_add(1, Ordering::Release);
     // bump the body cache generation so /api/data is rebuilt on the next read
     sh.records_gen.fetch_add(1, Ordering::Relaxed);
 }
@@ -860,10 +843,6 @@ pub(crate) async fn api_custom_post(State(sh): State<Shared>, Json(v): Json<Valu
         return json_ok(json!({"ok": false, "error": format!("cannot write config: {e}")}));
     }
     reset_custom_rows(&sh.0);
-    {
-        let mut fs = lock(&sh.0.files_state);
-        fs.retain(|_, st| st.agent < 10);
-    }
     json_ok(json!({"ok": true, "id": id, "format": cfg.sources.last().map(|c| c.format.clone()).unwrap_or_default(),
                    "note": "saved; the scan picks it up within a second"}))
 }
@@ -883,10 +862,6 @@ pub(crate) async fn api_custom_remove(State(sh): State<Shared>, Json(v): Json<Va
         return json_ok(json!({"ok": false, "error": format!("cannot write config: {e}")}));
     }
     reset_custom_rows(&sh.0);
-    {
-        let mut fs = lock(&sh.0.files_state);
-        fs.retain(|_, st| st.agent < 10);
-    }
     json_ok(json!({"ok": true, "removed": before - cfg.sources.len()}))
 }
 
@@ -996,6 +971,7 @@ pub(crate) async fn api_rescan(State(sh): State<Shared>) -> impl IntoResponse {
     }
     // per-file message-id dedup must be cleared or re-read lines are skipped
     lock(&sh.0.seen).clear();
+    sh.0.fs_gen.fetch_add(1, Ordering::Release);
     // offsets are re-persisted by the tick loop on the next pass
     let body = serde_json::to_vec(&json!({"ok": true, "files_reset": n})).unwrap();
     ([(header::CONTENT_TYPE, "application/json; charset=utf-8"),
@@ -1046,6 +1022,7 @@ pub(crate) async fn run_scan(sh: Shared) {
         fs.len() as u64
     };
     lock(&sh.0.seen).clear();          // 逐文件去重表也要清，否则重读的行会被跳过
+    sh.0.fs_gen.fetch_add(1, Ordering::Release);
     {
         let mut s = lock(&sh.0.scan);
         s.files_reset = files;
@@ -1069,10 +1046,18 @@ pub(crate) async fn run_scan(sh: Shared) {
     }
     let added: Vec<String> = rows.iter().filter(|r| r["added"].as_bool().unwrap_or(false))
         .map(|r| r["name"].as_str().unwrap_or("?").to_string()).collect();
+    if !added.is_empty() {
+        reset_custom_rows(&sh.0);
+    }
 
-    // ③ 汇总（记录数还在后台增长，status 里会继续更新）
+    // ③ 汇总：等到后台 tick 真正完成一轮读取（最多等 25 秒）再读记录数，
+    // 避免固定 sleep 3 秒时大库还没扫完就误报「+0 条」。
     scan_phase(&sh, "重新读取转录并入库");
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let wait_after = sh.0.tick_gen.load(Ordering::Acquire);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while sh.0.tick_gen.load(Ordering::Acquire) <= wait_after && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
     let after = lock(&sh.0.records).len() as i64;
     if added.is_empty() {
         scan_log(&sh, "✓ 完成：没有发现新的可解析数据源".to_string());

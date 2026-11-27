@@ -151,6 +151,21 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
     ("parser_repair_v10",
      "DELETE FROM records WHERE a=7;
       DELETE FROM file_state WHERE agent=7;"),
+    // v11: (1) After Gemini CLI was retired (v6), pi/Kimi/iFlow/Qoder still
+    // emitted their pre-v6 agent ids (6/7/8/9 instead of 5/6/7/8), mislabelling
+    // every record by +1; (2) Antigravity (9) moved from binary `conversations/*.db`
+    // placeholders to real JSONL transcripts (`brain/*/.system_generated/logs/transcript.jsonl`).
+    // Drop records and file_state for agents 5..=9 so they re-ingest cleanly.
+    ("parser_repair_v11",
+     "DELETE FROM records WHERE a IN (5, 6, 7, 8, 9);
+      DELETE FROM file_state WHERE agent IN (5, 6, 7, 8, 9);"),
+    // v12: Antigravity records now resolve each conversation's workspace path
+    // from `~/.gemini/antigravity/conversation_summaries.db` instead of using
+    // the literal `"antigravity"` label for every session. Drop agent 9 rows
+    // and offsets so existing Antigravity history re-ingests with real projects.
+    ("parser_repair_v12",
+     "DELETE FROM records WHERE a=9;
+      DELETE FROM file_state WHERE agent=9;"),
 ];
 
 /// Lock a mutex, recovering from poisoning instead of panicking.
@@ -213,6 +228,7 @@ impl Store {
     }
 
     // returns true when the row is new (not a duplicate)
+    #[allow(dead_code)]
     pub(crate) fn insert(&self, r: &Record) -> bool {
         // the last gate before the disk: whatever a future call site forgets,
         // an absurd value cannot be stored (see MAX_RECORD_TOKENS)
@@ -222,6 +238,39 @@ impl Store {
             "INSERT OR IGNORE INTO records(a,m,t,i,o,c,s,p) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![r.a, r.m, r.t, r.i, r.o, r.c, r.s, r.p],
         ), Ok(n) if n > 0)
+    }
+
+    /// Insert a batch of records in one SQLite transaction, returning only the
+    /// rows that were newly inserted (clamped via `sane`). A catch-up scan
+    /// after days offline can yield thousands of rows; committing once instead
+    /// of per row turns seconds of WAL churn into milliseconds.
+    pub(crate) fn insert_batch(&self, records: &[Record]) -> Vec<Record> {
+        if records.is_empty() {
+            return Vec::new();
+        }
+        let mut conn = lock(&self.conn);
+        let Ok(tx) = conn.transaction() else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        {
+            let Ok(mut stmt) = tx.prepare_cached(
+                "INSERT OR IGNORE INTO records(a,m,t,i,o,c,s,p) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            ) else {
+                return Vec::new();
+            };
+            for raw in records {
+                let r = sane(raw.clone());
+                if matches!(stmt.execute(params![r.a, r.m, r.t, r.i, r.o, r.c, r.s, r.p]), Ok(n) if n > 0) {
+                    kept.push(r);
+                }
+            }
+        }
+        if tx.commit().is_ok() {
+            kept
+        } else {
+            Vec::new()
+        }
     }
 
     /// Drop every row that came from a user-added source (agent ids ≥ 10) plus
@@ -278,14 +327,23 @@ impl Store {
     }
 
     pub(crate) fn save_file_states(&self, dirty: &[(String, u8, u64)]) {
-        let conn = lock(&self.conn);
-        for (path, agent, off) in dirty {
-            let _ = conn.execute(
+        if dirty.is_empty() {
+            return;
+        }
+        let mut conn = lock(&self.conn);
+        let Ok(tx) = conn.transaction() else { return };
+        {
+            let Ok(mut stmt) = tx.prepare_cached(
                 "INSERT INTO file_state(path, agent, off) VALUES(?1,?2,?3)
                  ON CONFLICT(path) DO UPDATE SET agent=?2, off=?3",
-                params![path, agent, *off as i64],
-            );
+            ) else {
+                return;
+            };
+            for (path, agent, off) in dirty {
+                let _ = stmt.execute(params![path, agent, *off as i64]);
+            }
         }
+        let _ = tx.commit();
     }
 
     pub(crate) fn load_kv(&self, k: &str) -> Option<String> {

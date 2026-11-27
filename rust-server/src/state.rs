@@ -17,6 +17,13 @@ pub(crate) struct AppState {
     /// `(generation, serialised "records" JSON array)`. See `api_data`.
     pub(crate) data_cache: Mutex<(u64, axum::body::Bytes)>,
     pub(crate) files_state: Mutex<HashMap<String, FileState>>,
+    /// Bumped whenever `files_state` is reset externally (`api_rescan`,
+    /// `run_scan`, or custom-source changes) so an in-flight background tick
+    /// knows not to overwrite the reset with its pre-reset snapshot.
+    pub(crate) fs_gen: AtomicU64,
+    /// Bumped at the end of every completed background tick so `run_scan` can
+    /// wait for a real scan pass instead of sleeping a fixed 3 seconds.
+    pub(crate) tick_gen: AtomicU64,
     pub(crate) meta: Mutex<HashMap<String, CodexMeta>>,
     // gemini/qwen/pi/kimi: per-file seen message ids (dedup re-appended lines)
     pub(crate) seen: Mutex<HashMap<String, std::collections::HashSet<String>>>,

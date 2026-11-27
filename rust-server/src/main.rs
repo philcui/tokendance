@@ -148,20 +148,25 @@ async fn main() {
         }
     };
 
-    // fast startup: history from SQLite, per-file offsets persisted
+    // fast startup: load history from SQLite and bind HTTP *before* running the
+    // incremental scan. After days offline, hundreds of MB of new transcripts
+    // can take >5 s to parse; blocking `TcpListener::bind` behind that scan
+    // made the menu-bar app's handshake time out and kill the server mid-scan
+    // before any progress was persisted, trapping the app in a restart loop.
     let t0 = std::time::Instant::now();
-    let mut recs = store.load_records();
+    let recs = store.load_records();
     let db_had_state = !recs.is_empty();
-    let mut files_state = store.load_file_state();
-    let mut meta: HashMap<String, CodexMeta> = store.load_kv("codex_meta")
+    let initial_recs_len = recs.len();
+    let files_state = store.load_file_state();
+    let meta: HashMap<String, CodexMeta> = store.load_kv("codex_meta")
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let mut seen: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let seen: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     // Claude Code project directory → readable project label (the longest common
     // prefix of that project's cwds). Persisted so a tail-only incremental read
     // cannot restart the label from a subdirectory.
-    let mut proj_roots: HashMap<String, String> = store.load_kv("proj_roots")
+    let proj_roots: HashMap<String, String> = store.load_kv("proj_roots")
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let mut oc_state: HashMap<String, Vec<i64>> = store.load_kv("oc_state")
+    let oc_state: HashMap<String, Vec<i64>> = store.load_kv("oc_state")
         .map(|s| oc_state_parse(&s)).unwrap_or_default();
     // "baseline only, do not emit" is needed exactly when we have no persisted
     // baseline AND rows already exist — re-reporting there would double count.
@@ -173,31 +178,6 @@ async fn main() {
     // *and* no OpenCode rows left, the scan re-emits the cumulative totals as a
     // single record, which is exactly what `parser_repair_v7` relies on.
     let oc_initial = store.load_kv("oc_state").is_none() && recs.iter().any(|r| r.a == 4);
-    eprintln!("scanning… (db loaded {} records)", recs.len());
-    let (new, dirty, roots_changed) = tick(
-        &mut files_state, &mut meta, &mut seen,
-        &AtomicU64::new(999_000), &mut proj_roots);
-    let (oc_new, oc_changed) = tick_opencode(&mut oc_state, oc_initial);
-    store.save_file_states(&dirty);
-    if !roots_changed.is_empty() {
-        store.save_kv("proj_roots", &serde_json::to_string(&proj_roots).unwrap_or_default());
-    }
-    if oc_changed {
-        store.save_kv("oc_state", &oc_state_json(&oc_state));
-    }
-    let mut fresh = Vec::new();
-    for r in new.into_iter().chain(oc_new.into_iter()) {
-        let r = sane(r);   // the in-memory copy is clamped too, not just the row
-        if store.insert(&r) {
-            fresh.push(r);
-        }
-    }
-    if db_had_state && !fresh.is_empty() {
-        eprintln!("incremental: +{} new records", fresh.len());
-    }
-    recs.extend(fresh.iter().cloned());
-    recs.sort_by_key(|r| r.t);
-    eprintln!("ready: {} records in {:.1} ms", recs.len(), t0.elapsed().as_millis());
 
     // Bundled pages resolve in a fixed order: a user override in
     // ~/.tokendance/ wins, then the working directory (dev runs), then the
@@ -260,6 +240,8 @@ async fn main() {
         records_gen: AtomicU64::new(0),
         data_cache: Mutex::new((u64::MAX, axum::body::Bytes::new())),
         files_state: Mutex::new(files_state),
+        fs_gen: AtomicU64::new(0),
+        tick_gen: AtomicU64::new(0),
         meta: Mutex::new(meta),
         seen: Mutex::new(seen),
         oc_state: Mutex::new(oc_state),
@@ -277,6 +259,21 @@ async fn main() {
     });
     let sh = Shared(state.clone());
 
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Bind *before* starting background scanners: if the port is already taken,
+    // fail fast in milliseconds without contending for SQLite or parsing logs;
+    // if it is free, `/api/hello` and `/api/live` answer immediately while the
+    // first catch-up scan runs off-thread.
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("FATAL: cannot bind {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("serving on http://127.0.0.1:{} (db: {}, loaded {} records in {} ms)",
+              port, db_path.display(), initial_recs_len, t0.elapsed().as_millis());
+
     // Automatic discovery: no name required. Runs shortly after start-up (so the
     // first scan is not competing with it) and every six hours after that.
     {
@@ -290,82 +287,98 @@ async fn main() {
                 if !added.is_empty() {
                     eprintln!("discovered {} source(s): {}", added.len(), added.join("; "));
                     reset_custom_rows(&st);
-                    {
-                        let mut fs = lock(&st.files_state);
-                        fs.retain(|_, x| x.agent < 10);
-                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
             }
         });
     }
 
-    // background tick loop, 1s cadence
+    // background tick loop, 1s cadence (first iteration performs the startup
+    // incremental catch-up). Offloaded onto blocking threads so a multi-hundred
+    // MB backlog never stalls HTTP responses or `/api/hello`.
     {
         let st = state.clone();
         let store = store.clone();
         tokio::spawn(async move {
             let mut n = 0u64;
+            let mut first_done = false;
+            let mut oc_init_pending = oc_initial;
+            eprintln!("scanning… (db loaded {} records)", initial_recs_len);
             loop {
-                // take maps out (no per-second clone), scan, then put updated maps back
-                let (mut fs, mut mt, mut sn, mut oc, mut pr) = {
-                    let mut a = lock(&st.files_state);
-                    let mut b = lock(&st.meta);
-                    let mut c = lock(&st.seen);
-                    let mut d = lock(&st.oc_state);
-                    let mut e = lock(&st.proj_roots);
-                    (std::mem::take(&mut *a), std::mem::take(&mut *b),
-                     std::mem::take(&mut *c), std::mem::take(&mut *d),
-                     std::mem::take(&mut *e))
-                };
-                let (new, dirty, roots_changed) =
-                    tick(&mut fs, &mut mt, &mut sn, &st.latest_write_ago_ms, &mut pr);
-                let (oc_new, oc_changed) = tick_opencode(&mut oc, false);
-                {
-                    let mut a = lock(&st.files_state);
-                    *a = fs;
-                    let mut b = lock(&st.meta);
-                    *b = mt;
-                    let mut c = lock(&st.seen);
-                    *c = sn;
-                    let mut d = lock(&st.oc_state);
-                    *d = oc;
-                    let mut e = lock(&st.proj_roots);
-                    *e = pr;
-                }
-                if !dirty.is_empty() {
-                    store.save_file_states(&dirty);
-                }
-                if !roots_changed.is_empty() {
-                    let snapshot = lock(&st.proj_roots).clone();
-                    store.save_kv("proj_roots",
-                                  &serde_json::to_string(&snapshot).unwrap_or_default());
-                }
-                if oc_changed {
-                    let snapshot = lock(&st.oc_state).clone();
-                    store.save_kv("oc_state", &oc_state_json(&snapshot));
-                }
-                let mut kept = Vec::new();
-                if !new.is_empty() || !oc_new.is_empty() {
-                    for r in new.into_iter().chain(oc_new.into_iter()) {
-                        let r = sane(r);   // ditto: memory and disk see the same value
-                        if store.insert(&r) {
-                            kept.push(r);
+                let gen_before = st.fs_gen.load(Ordering::Acquire);
+                let (mut fs, mut mt, mut sn, mut oc, mut pr) = (
+                    lock(&st.files_state).clone(),
+                    lock(&st.meta).clone(),
+                    lock(&st.seen).clone(),
+                    lock(&st.oc_state).clone(),
+                    lock(&st.proj_roots).clone(),
+                );
+                let st_scan = st.clone();
+                let use_oc_initial = oc_init_pending;
+                let scan_res = offload(move || {
+                    let (new, dirty, roots_changed) =
+                        tick(&mut fs, &mut mt, &mut sn, &st_scan.latest_write_ago_ms, &mut pr);
+                    let (oc_new, oc_changed) = tick_opencode(&mut oc, use_oc_initial);
+                    (fs, mt, sn, oc, pr, new, dirty, roots_changed, oc_new, oc_changed)
+                }).await;
+
+                if let Some((fs, mt, sn, oc, pr, new, dirty, roots_changed, oc_new, oc_changed)) = scan_res {
+                    if st.fs_gen.load(Ordering::Acquire) == gen_before {
+                        let mt_snap = if !new.is_empty() || !oc_new.is_empty() { Some(mt.clone()) } else { None };
+                        let pr_snap = if !roots_changed.is_empty() { Some(pr.clone()) } else { None };
+                        let oc_snap = if oc_changed { Some(oc.clone()) } else { None };
+                        {
+                            *lock(&st.files_state) = fs;
+                            *lock(&st.meta) = mt;
+                            *lock(&st.seen) = sn;
+                            *lock(&st.oc_state) = oc;
+                            *lock(&st.proj_roots) = pr;
                         }
+                        oc_init_pending = false;
+
+                        let combined: Vec<Record> = new.into_iter().chain(oc_new.into_iter()).collect();
+                        let store_w = store.clone();
+                        let kept = offload(move || {
+                            // Persist records *before* advancing file offsets so
+                            // a crash in between cannot silently skip records.
+                            let kept = store_w.insert_batch(&combined);
+                            if !dirty.is_empty() {
+                                store_w.save_file_states(&dirty);
+                            }
+                            if let Some(snapshot) = pr_snap {
+                                store_w.save_kv("proj_roots",
+                                                &serde_json::to_string(&snapshot).unwrap_or_default());
+                            }
+                            if let Some(snapshot) = oc_snap {
+                                store_w.save_kv("oc_state", &oc_state_json(&snapshot));
+                            }
+                            if let Some(snapshot) = mt_snap {
+                                store_w.save_kv("codex_meta",
+                                                &serde_json::to_string(&snapshot).unwrap_or_default());
+                            }
+                            kept
+                        }).await.unwrap_or_default();
+
+                        if !kept.is_empty() {
+                            if !first_done && db_had_state {
+                                eprintln!("incremental: +{} new records", kept.len());
+                            }
+                            {
+                                let mut recs = lock(&st.records);
+                                recs.extend(kept.iter().cloned());
+                                recs.sort_by_key(|r| r.t);
+                            }
+                            // invalidate the /api/data body cache
+                            st.records_gen.fetch_add(1, Ordering::Relaxed);
+                            let _ = st.tx.send(kept);
+                        }
+                        if !first_done {
+                            first_done = true;
+                            let total = lock(&st.records).len();
+                            eprintln!("ready: {} records in {} ms", total, t0.elapsed().as_millis());
+                        }
+                        st.tick_gen.fetch_add(1, Ordering::Release);
                     }
-                    // codex meta evolves with transcripts — persist for next start
-                    let snapshot = lock(&st.meta).clone();
-                    store.save_kv("codex_meta", &serde_json::to_string(&snapshot).unwrap_or_default());
-                }
-                if !kept.is_empty() {
-                    {
-                        let mut recs = lock(&st.records);
-                        recs.extend(kept.iter().cloned());
-                        recs.sort_by_key(|r| r.t);
-                    }
-                    // invalidate the /api/data body cache
-                    st.records_gen.fetch_add(1, Ordering::Relaxed);
-                    let _ = st.tx.send(kept);
                 }
                 n += 1;
                 if n % 600 == 0 {
@@ -409,9 +422,6 @@ async fn main() {
         .fallback(not_found)
         .with_state(sh);
 
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    eprintln!("serving on http://127.0.0.1:{} (db: {})", port, db_path.display());
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -509,6 +519,28 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].i, MAX_RECORD_TOKENS);
         assert_eq!(back[0].o, 5);
+    }
+
+    #[test]
+    fn insert_batch_deduplicates_clamps_and_persists_file_states() {
+        let store = Store::in_memory().unwrap();
+        let batch = vec![
+            rec(1, "codex", 1000, 500, 100, 400, "s1", "p1"),
+            rec(1, "codex", 1000, 500, 100, 400, "s1", "p1"), // duplicate in same batch
+            rec(1, "codex", 2000, i64::MAX, -10, 50, "s2", "p2"),
+        ];
+        let kept = store.insert_batch(&batch);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1].i, MAX_RECORD_TOKENS);
+        assert_eq!(kept[1].o, 0);
+        // second insert of same batch must keep nothing
+        assert!(store.insert_batch(&batch).is_empty());
+        assert_eq!(store.load_records().len(), 2);
+
+        store.save_file_states(&[("/tmp/a.jsonl".into(), 1, 1234), ("/tmp/b.jsonl".into(), 2, 5678)]);
+        let fs = store.load_file_state();
+        assert_eq!(fs.get("/tmp/a.jsonl").map(|s| (s.agent, s.off)), Some((1, 1234)));
+        assert_eq!(fs.get("/tmp/b.jsonl").map(|s| (s.agent, s.off)), Some((2, 5678)));
     }
 
     /// macOS answers a read of `~/Library/Application Support/AddressBook` with a
@@ -613,7 +645,7 @@ mod tests {
                 "type": "event_msg",
                 "payload": {"type": "session_meta", "cwd": spelling, "model": "gpt-x"}
             });
-            codex_line(&d, key, &mut meta).is_none();   // meta line: no usage
+            assert!(codex_line(&d, key, &mut meta).is_none());   // meta line: no usage
             meta.entry(key.to_string()).or_insert_with(|| CodexMeta { cwd: None, model: None, provider: None });
             let usage = json!({
                 "type": "event_msg", "timestamp": "2026-09-15T10:00:01Z",
@@ -630,7 +662,7 @@ mod tests {
         let pi_path = Path::new("/tmp/--Users-alice-WorkBuddy--/2026-09-15T10-00-00_x.jsonl");
         let pkey = "5|2026-09-15T10-00-00_x.jsonl";
         let pline = json!({"type": "session", "cwd": repo, "timestamp": "2026-09-15T10:00:00Z"});
-        pi_line(&pline, pi_path, 0, &mut pmeta, pkey).is_none();   // session header: no usage
+        assert!(pi_line(&pline, pi_path, 0, &mut pmeta, pkey).is_none());   // session header: no usage
         let puse = json!({
             "type": "assistant", "timestamp": "2026-09-15T10:00:05Z", "model": "pi-model",
             "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0}
@@ -1162,11 +1194,12 @@ mod tests {
             "type": "assistant", "id": "a1", "timestamp": "2026-09-13T10:00:00+08:00",
             "model": "kimi-k2", "usage": {"input": 120, "output": 30, "cacheRead": 90, "cacheWrite": 10}
         });
-        let r = pi_line(&da, fa, 1111, mk, "6|s01.jsonl").unwrap();
+        let r = pi_line(&da, fa, 1111, mk, "5|s01.jsonl").unwrap();
         // input = input + cacheRead + cacheWrite (pi's own `totalTokens` rule):
         // 120 + 90 + 10. Storing 120 alone is the bug that produced a 667.5%
         // cache-hit rate on the HUD.
-        assert_eq!((r.a, r.i, r.o, r.c, r.m.as_str()), (6, 220, 30, 90, "kimi-k2"));
+        assert_eq!((r.a, r.i, r.o, r.c, r.m.as_str()), (5, 220, 30, 90, "kimi-k2"));
+        assert_eq!(AGENT_NAMES[r.a as usize], "pi");
         assert!(r.c <= r.i, "cache reads cannot exceed input");
         assert_eq!(r.s, "s01");
         let db = json!({
@@ -1216,7 +1249,8 @@ mod tests {
         let d = json!({"type": "_usage", "ts": "2026-09-13T10:00:00+08:00",
                        "input_tokens": 700, "output_tokens": 120, "cached_tokens": 600});
         let r = kimi_line(&d, fp, 1111).unwrap();
-        assert_eq!((r.a, r.i, r.o, r.c), (7, 700, 120, 600));
+        assert_eq!((r.a, r.i, r.o, r.c), (6, 700, 120, 600));
+        assert_eq!(AGENT_NAMES[r.a as usize], "Kimi");
         // 会话取的是**目录**，不是文件名：文件名是常量，所有会话都会撞在一起。
         assert_eq!((r.s.as_str(), r.p.as_str()), ("s9", "abc123"));
         let d = json!({"kind": "assistant", "model": "kimi-k2.5",
@@ -1247,7 +1281,8 @@ mod tests {
             "model": "kimi-k2", "tokens": {"input": 220, "output": 33, "cached": 200}
         });
         let r = iflow_line(&d, fp, 1111).unwrap();
-        assert_eq!((r.a, r.i, r.o, r.c, r.m.as_str()), (8, 220, 33, 200, "kimi-k2"));
+        assert_eq!((r.a, r.i, r.o, r.c, r.m.as_str()), (7, 220, 33, 200, "kimi-k2"));
+        assert_eq!(AGENT_NAMES[r.a as usize], "iFlow");
         assert_eq!(r.s, "e1");
     }
 
@@ -1259,11 +1294,54 @@ mod tests {
             "message": {"model": "glm-5", "usage": {"input_tokens": 90, "output_tokens": 11}}
         });
         let r = qoder_line(&d, fp, 1111).unwrap();
-        assert_eq!((r.a, r.i, r.o), (9, 90, 11));
+        assert_eq!((r.a, r.i, r.o), (8, 90, 11));
+        assert_eq!(AGENT_NAMES[r.a as usize], "Qoder");
         let d = json!({"ts": "2026-09-13T10:00:00+08:00",
                        "usage": {"prompt_tokens": 60, "completion_tokens": 7}});
         let r = qoder_line(&d, fp, 1111).unwrap();
         assert_eq!((r.i, r.o), (60, 7));
+    }
+
+    #[test]
+    fn antigravity_line_sums_cache_read_into_input() {
+        let fp = Path::new("/home/u/.gemini/antigravity/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl");
+        let d = json!({
+            "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-27T13:03:17Z", "model": "gemini-4-neon-xhigh",
+            "input_tokens": 4020, "cache_read_tokens": 16509, "output_tokens": 741
+        });
+        let mut meta = HashMap::new();
+        // Without summary metadata, falls back to "antigravity"
+        let r = parse_line(9, &d, fp, &mut meta, 0, &CustomFile::default()).unwrap();
+        assert_eq!(r.a, 9);
+        assert_eq!(AGENT_NAMES[r.a as usize], "Antigravity");
+        assert_eq!((r.i, r.o, r.c), (4020 + 16509, 741, 16509));
+        assert!(r.c <= r.i);
+        assert_eq!(r.m, "gemini-4-neon-xhigh");
+        assert_eq!(r.s, "555555555555");
+        assert_eq!(r.p, "antigravity");
+
+        // With workspace URI resolved from conversation_summaries.db (percent-decoded UTF-8)
+        let uri = "file:///Users/alice/Desktop/%E9%A1%B9%E7%9B%AE/%E7%A4%BA%E4%BE%8B%E5%B7%A5%E7%A8%8B/";
+        let decoded = antigravity_workspace_path(uri).unwrap();
+        assert_eq!(decoded, "/Users/alice/Desktop/项目/示例工程");
+        assert_eq!(percent_decode("a%20b%C2%B7c%ZZ"), "a b·c%ZZ");
+        meta.insert("9|11111111-2222-3333-4444-555555555555".into(), CodexMeta {
+            cwd: Some(decoded.clone()), model: None, provider: None,
+        });
+        let r_proj = parse_line(9, &d, fp, &mut meta, 0, &CustomFile::default()).unwrap();
+        assert_eq!(r_proj.p, decoded);
+
+        // Checkpoint step without model still parses with fallback name
+        let cp = json!({
+            "step_index": 10, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+            "created_at": "2026-11-27T13:05:00Z",
+            "input_tokens": 2000, "cache_read_tokens": 50000, "output_tokens": 500
+        });
+        let r2 = antigravity_line(&cp, fp, 0, &meta).unwrap();
+        assert_eq!((r2.i, r2.o, r2.c, r2.m.as_str(), r2.p.as_str()), (52000, 500, 50000, "antigravity", decoded.as_str()));
+        // User input without token counts yields None
+        assert!(antigravity_line(&json!({"source": "USER_EXPLICIT", "content": "hi"}), fp, 0, &meta).is_none());
     }
 
     #[test]

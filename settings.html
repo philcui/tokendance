@@ -159,7 +159,7 @@ select:focus, input:focus-visible, button:focus-visible{outline:2px solid var(--
 
   <div class="card">
     <h2 data-i18n="src_h">数据源检测</h2>
-    <div class="note" data-i18n="src_n">新安装的 agent 会被自动发现。「重新扫描」在<a href="/sources" id="srcLink" style="color:var(--accent);text-decoration:none" data-i18n="src_link">数据源详情 →</a>里。</div>
+    <div class="note"><span data-i18n="src_n">只列出本机真正统计到用量的数据源。新安装的 agent 会被自动发现；「重新扫描」在</span> <a href="/sources" id="srcLink" style="color:var(--accent);text-decoration:none" data-i18n="src_link">数据源详情 →</a></div>
     <div id="srcList"></div>
   </div>
 
@@ -174,7 +174,7 @@ const I18N = {
        lang_h:'界面语言',
        theme_h:'主题外观', theme_n:'默认跟随系统浅色 / 深色；挂件的玻璃、文字与图标会一起切换。',
        auto:'跟随系统', light:'浅色', dark:'深色',
-       src_h:'数据源', src_n:'只列出本机真正统计到用量的数据源。新安装的 agent 会被自动发现；「重新扫描」在数据源详情页里。',
+       src_h:'数据源', src_n:'只列出本机真正统计到用量的数据源。新安装的 agent 会被自动发现；「重新扫描」在',
        src_empty:'本机还没有正在统计的数据源 · 运行 AI 编码工具后自动出现', loc_records:'条记录', src_link:'数据源详情 →',
        saved:'已保存',
        fail:'加载失败：' },
@@ -183,7 +183,7 @@ const I18N = {
        lang_h:'Language',
        theme_h:'Appearance', theme_n:'Follows the system light / dark mode by default; the HUD glass, text and icons switch with it.',
        auto:'System', light:'Light', dark:'Dark',
-       src_h:'Data sources', src_n:'Newly installed agents are detected automatically. "Rescan" lives under Source details.',
+       src_h:'Data sources', src_n:'Only sources that produced usage on this Mac are listed. Newly installed agents are detected automatically; "Rescan" lives in',
        src_empty:'No source on this Mac is producing usage yet — run an AI coding tool and it will appear', loc_records:'records', src_link:'Source details →',
        saved:'Saved',
        fail:'Load failed: ' }

@@ -59,6 +59,7 @@ impl CustomSource {
     /// slot by position in the file, so removing one renumbers the ones after it
     /// — the same trap `parser_repair_v6` dealt with, handled here by rebuilding
     /// custom rows from scratch whenever the set changes (see `api_custom_post`).
+    #[allow(dead_code)]
     pub(crate) fn agent_id(&self) -> u8 { 10 + custom_index(&self.id) as u8 }
 }
 

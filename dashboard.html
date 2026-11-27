@@ -89,6 +89,7 @@ h1{font-size:20px;margin-bottom:2px;display:flex;align-items:center;gap:10px}
 .chip.agent7.on{background:#e11d48;border-color:#e11d48}
 .chip.agent8.on{background:#4f46e5;border-color:#4f46e5}
 .chip.agent9.on{background:#65a30d;border-color:#65a30d}
+.chip.custom.on{background:var(--chip-c);border-color:var(--chip-c);color:#fff}
 .models{display:flex;flex-wrap:wrap;gap:6px;max-width:560px}
 .mchip{border:1px solid var(--border);border-radius:14px;padding:4px 10px;font-size:11px;cursor:pointer;background:var(--card);user-select:none}
 .mchip.on{background:var(--purple);color:#fff;border-color:var(--purple)}
@@ -418,7 +419,7 @@ let filters = {from:null, to:null, agents:new Set(), models:new Set(), proj:''};
 // of this script has been evaluated.
 // 10 rows a page, same as the session table: the call log is read to spot what
 // just happened, not to page through. The selector still offers up to 100.
-const REC = {page:0, size:10, sort:'t', dir:'desc', total:0, sig:'', seq:0, timer:null};
+const REC = {page:0, size:10, sort:'t', dir:'desc', total:0, sig:'', filterSig:'', seq:0, timer:null};
 
 // ---- preferences (lang / theme) ----
 // Single source of truth is the server (/api/settings) so the menubar HUD and
@@ -605,10 +606,30 @@ function openStream(){
     try{
       const d = JSON.parse(ev.data);
       if (d.new && d.new.length){
+        // If a brand-new custom agent id arrived that AGENT_NAMES doesn't know
+        // yet, do a full load() so AGENT_NAMES and /api/sources stay in sync.
+        if (d.new.some(r => r.a >= AGENT_NAMES.length)) { load(); loadDetect(); return; }
         ALL = ALL.concat(d.new);
-        // a source that starts producing mid-session needs its chip, otherwise
-        // its records would be in the totals but silently unfilterable
-        if (d.new.some(r => !document.querySelector('.chip[data-a="'+r.a+'"]'))) buildAgentChips();
+        STATUS.count = ALL.length;
+        const stEl = document.getElementById('status');
+        if (stEl && STATUS.loaded) stEl.textContent = statusLine();
+        let needAgent = false, needModel = false, needProj = false;
+        const projSel = document.getElementById('projSel');
+        const knownProjs = new Set([...projSel.options].map(o => o.value));
+        for (const r of d.new) {
+          if (!document.querySelector('.chip[data-a="'+r.a+'"]')) {
+            filters.agents.add(r.a);
+            needAgent = true;
+          }
+          if (!document.querySelector('.mchip[data-m="'+CSS.escape(r.m)+'"]')) {
+            filters.models.add(r.m);
+            needModel = true;
+          }
+          if (r.p && !knownProjs.has(r.p)) { knownProjs.add(r.p); needProj = true; }
+        }
+        if (needAgent) { buildAgentChips(); loadDetect(); }
+        if (needModel) buildModelChips(true);
+        if (needProj) buildProjSel();
         document.getElementById('liveDot').classList.remove('off');
         renderThrottled();
       }
@@ -621,13 +642,16 @@ function openStream(){
   };
 }
 
-function buildModelChips(){
+function buildModelChips(preserveSelection){
   const counts = {};
   ALL.forEach(r=>counts[r.m]=(counts[r.m]||0)+r.i);
   const models = Object.keys(counts).sort((a,b)=>counts[b]-counts[a]);
   const box = document.getElementById('modelChips');
-  box.innerHTML = models.map(m=>'<div class="mchip on" data-m="'+m+'" title="'+fmt(counts[m])+t('input_unit')+'">'+m+'</div>').join('');
-  filters.models = new Set(models);
+  if (!preserveSelection) filters.models = new Set(models);
+  box.innerHTML = models.map(m=>{
+    const on = filters.models.has(m);
+    return '<div class="mchip'+(on?' on':'')+'" data-m="'+esc(m)+'" title="'+esc(fmt(counts[m])+t('input_unit'))+'">'+esc(m)+'</div>';
+  }).join('');
   box.querySelectorAll('.mchip').forEach(el=>el.onclick=()=>{
     const m=el.dataset.m;
     if(filters.models.has(m)){filters.models.delete(m);el.classList.remove('on');}
@@ -638,7 +662,7 @@ function buildModelChips(){
 function buildProjSel(){
   const projs = [...new Set(ALL.map(r=>r.p))].sort();
   const sel = document.getElementById('projSel');
-  sel.innerHTML = '<option value="">'+t('all_projects')+'</option>'+projs.map(p=>'<option>'+p+'</option>').join('');
+  sel.innerHTML = '<option value="">'+esc(t('all_projects'))+'</option>'+projs.map(p=>'<option value="'+esc(p)+'">'+esc(p)+'</option>').join('');
   sel.value = filters.proj;   // preserve selection across language switches / rebuilds
   sel.onchange = ()=>{filters.proj=sel.value; render();};
 }
@@ -919,7 +943,7 @@ let SESS = {page:1, size:10, items:[], sig:''};
 /// reload brings the same filters and slightly more records; that must not
 /// bounce the reader back to page 1.
 function sessSig(){
-  return JSON.stringify([filters.from, filters.to, [...filters.agents].sort(), filters.proj]);
+  return JSON.stringify([filters.from, filters.to, [...filters.agents].sort(), [...filters.models].sort(), filters.proj]);
 }
 
 function renderSessTable(){
@@ -992,6 +1016,8 @@ function recSig(){
 }
 
 function scheduleRecords(force){
+  const fSig = JSON.stringify([filters.from, filters.to, [...filters.agents].sort(), [...filters.models].sort(), filters.proj]);
+  if (fSig !== REC.filterSig) { REC.filterSig = fSig; REC.page = 0; }
   const sig = recSig();
   if (!force && sig === REC.sig) return;
   clearTimeout(REC.timer);
@@ -1161,11 +1187,11 @@ function renderSupport(){
     if (s.parseable === false) bits.push(t('sup_unparsed'));
     if (s.custom) bits.unshift(s.discovered ? t('sup_auto') : t('sup_manual'));
     const note = bits.join(' · ');
-    return '<tr><td><b>'+s.name+'</b></td>'+
-      '<td style="font-family:ui-monospace,monospace;font-size:11px">'+src+'</td>'+
+    return '<tr><td><b>'+esc(s.name)+'</b></td>'+
+      '<td style="font-family:ui-monospace,monospace;font-size:11px">'+esc(src)+'</td>'+
       '<td><span style="background:#dcfce7;color:#166534;border-radius:10px;padding:2px 8px;font-size:11px;white-space:nowrap">'+
-        n+' '+t('loc_records')+'</span></td>'+
-      '<td style="white-space:normal;max-width:320px">'+note+'</td></tr>';
+        esc(n+' '+t('loc_records'))+'</span></td>'+
+      '<td style="white-space:normal;max-width:320px">'+esc(note)+'</td></tr>';
   }).join('');
 }
 renderSupport();
@@ -1177,8 +1203,8 @@ function barRender(id, rows, color){
   const total = r => r.i + r.o;
   const max = Math.max(...rows.map(total), 1);
   document.getElementById(id).innerHTML = rows.map(r=>
-    '<div class="row"><div class="name" title="'+r.name+'">'+r.name+'</div>'+
-    '<div class="track" title="'+t('metric_in')+' '+full(r.i)+' · '+t('metric_out')+' '+full(r.o)+'">'+
+    '<div class="row"><div class="name" title="'+esc(r.name)+'">'+esc(r.name)+'</div>'+
+    '<div class="track" title="'+esc(t('metric_in')+' '+full(r.i)+' · '+t('metric_out')+' '+full(r.o))+'">'+
       '<div class="fill" style="width:'+(total(r)/max*100).toFixed(1)+'%;background:'+color+'"></div></div>'+
     '<div class="val">'+fmt(total(r))+' · '+r.n+t('times')+'</div></div>').join('')
     || '<div style="color:var(--muted);font-size:12px">'+t('none')+'</div>';
@@ -1196,15 +1222,12 @@ document.querySelectorAll('#presets .chip').forEach(el=>el.onclick=()=>{
     const from=dstr(now.getTime()-(d-1)*86400000);
     filters.from=from; filters.to=to;
     document.getElementById('dFrom').value=from; document.getElementById('dTo').value=to;
-  } else if(d===1){
-    const today=dstr(Date.now());
-    filters.from=today; filters.to=today;
-    document.getElementById('dFrom').value=today; document.getElementById('dTo').value=today;
   }
   render();
 });
-document.getElementById('dFrom').onchange=e=>{filters.from=e.target.value||null;render();};
-document.getElementById('dTo').onchange=e=>{filters.to=e.target.value||null;render();};
+function clearPresets(){ document.querySelectorAll('#presets .chip').forEach(x=>x.classList.remove('on')); }
+document.getElementById('dFrom').onchange=e=>{clearPresets(); filters.from=e.target.value||null;render();};
+document.getElementById('dTo').onchange=e=>{clearPresets(); filters.to=e.target.value||null;render();};
 // The source filter is built from the data, not from a hardcoded list of the
 // ten built-ins: chips appear for the sources this machine actually has, so
 // the row cannot offer to filter by something that has never produced a
@@ -1222,8 +1245,8 @@ function buildAgentChips(){
   box.innerHTML = ids.map(a => {
     if (first) filters.agents.add(a);
     const on = filters.agents.has(a);
-    const cls = 'chip agent'+(a % 10)+(on ? ' on' : '');
-    const style = a < 10 ? '' : ' style="background:'+agentColor(a)+';border-color:'+agentColor(a)+'"';
+    const cls = a < 10 ? ('chip agent'+a+(on ? ' on' : '')) : ('chip custom'+(on ? ' on' : ''));
+    const style = a < 10 ? '' : ' style="--chip-c:'+agentColor(a)+'"';
     return '<div class="'+cls+'"'+style+' data-a="'+a+'">'+esc(AGENT_NAMES[a] || ('#'+a))+'</div>';
   }).join('');
   box.querySelectorAll('.chip[data-a]').forEach(el => el.onclick = () => {
@@ -1309,9 +1332,9 @@ function renderDur(){
   }).sort((a,b)=>b.gap - a.gap);  // most idle first
   document.getElementById('durBody').innerHTML = out.map(o=>{
     const [txt, color] = idleBadge(o.gap);
-    return '<tr><td><b>' + o.k + '</b></td><td>' + o.n + '</td><td>' + o.sessions + '</td><td>' +
+    return '<tr><td><b>' + esc(o.k) + '</b></td><td>' + o.n + '</td><td>' + o.sessions + '</td><td>' +
       fmtDur(o.activeMs) + '</td><td>' + fmtAgo(o.gap) + '</td>' +
-      '<td style="color:' + color + ';font-weight:600">' + txt + '</td></tr>';
+      '<td style="color:' + color + ';font-weight:600">' + esc(txt) + '</td></tr>';
   }).join('') || '<tr><td colspan="6" style="color:var(--muted)">'+t('no_data')+'</td></tr>';
 }
 

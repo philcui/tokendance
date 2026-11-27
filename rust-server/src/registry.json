@@ -12,7 +12,7 @@
     {"name": "Kimi Code",        "paths": ["~/.kimi-code", "~/.kimi"],                        "note": "wire.jsonl / context.jsonl"},
     {"name": "iFlow",            "paths": ["~/.iflow"],                                       "note": "gemini-cli fork"},
     {"name": "Qoder",            "paths": ["~/.qoder"],                                       "note": "projects/ + logs/sessions/"},
-    {"name": "Antigravity",      "paths": ["~/.gemini/antigravity", "~/.gemini/antigravity-ide"], "note": "one SQLite per conversation; usage is protobuf, mapping unconfirmed"},
+    {"name": "Antigravity",      "paths": ["~/.gemini/antigravity", "~/.gemini/antigravity-ide"], "note": "brain/*/.system_generated/logs/transcript.jsonl"},
     {"name": "Goose",            "paths": ["~/.local/state/goose", "~/.config/goose"],         "note": "logs/llm_request.*.jsonl (found by content scan on this machine)"},
     {"name": "VClaw",            "paths": ["~/Library/Application Support/VClaw"],             "note": ".openclaw/agents/main/sessions/*.jsonl"},
     {"name": "Cline",            "paths": ["~/.cline", "~/Library/Application Support/cline"], "note": "tasks/<id>/*.json (whole-file JSON, not read yet)"},

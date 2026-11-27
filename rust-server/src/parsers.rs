@@ -3,9 +3,9 @@
 // 由 `main.rs` 拆分而来，逻辑未改动。
 
 use crate::*;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Dotted lookup: `usage.prompt_tokens` walks nested objects.
 pub(crate) fn dig<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
@@ -26,7 +26,7 @@ pub(crate) fn dig_i64(v: &Value, path: &str) -> Option<i64> {
 /// mapping at all, which is the common case for someone's own program.
 pub(crate) const SELF_IN: &[&str] = &["input", "input_tokens", "prompt_tokens", "promptTokens", "in", "inputTokens"];
 pub(crate) const SELF_OUT: &[&str] = &["output", "output_tokens", "completion_tokens", "completionTokens", "out", "outputTokens"];
-pub(crate) const SELF_CACHED: &[&str] = &["cached", "cache_read", "cached_tokens", "cachedTokens", "cacheRead", "cache_read_input_tokens"];
+pub(crate) const SELF_CACHED: &[&str] = &["cached", "cache_read", "cache_read_tokens", "cached_tokens", "cachedTokens", "cacheRead", "cache_read_input_tokens"];
 pub(crate) const SELF_CACHE_WRITE: &[&str] = &["cache_write", "cache_write_input_tokens", "cacheWrite", "cache_creation_input_tokens"];
 pub(crate) const SELF_TOTAL: &[&str] = &["total_tokens", "totalTokens", "total"];
 pub(crate) const SELF_TIME: &[&str] = &["timestamp", "ts", "time", "created_at", "createdAt"];
@@ -153,139 +153,181 @@ pub(crate) fn custom_line(id: u8, d: &Value, fp: &Path, mtime: i64, src: &Custom
     Some(Record { a: id, m: model, t: ts, i, o, c, s: session, p: project })
 }
 
-// ---------- Antigravity (one SQLite database per conversation) ----------
+// ---------- Antigravity (transcript.jsonl under brain/<conv-id>/) ----------
 //
-// Where it keeps things: `~/.gemini/antigravity/conversations/<uuid>.db`, a
-// SQLite file per conversation with `gen_metadata` rows holding the model call
-// metadata as protobuf blobs. Its session index next door
-// (`conversation_summaries.db`) carries titles and timestamps only — no usage.
+// Antigravity writes structured per-step JSONL transcripts to
+// `~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl`
+// (with a sibling `transcript_full.jsonl` that must NOT also be read, or every
+// call is double-counted).
 //
-// What we know about the blob: inside top-level field 1 there is a repeated
-// message whose fields 1..11 include three small integers that move with the
-// conversation (`{1: 1318}` alone on the first call, `{1: 1318, 2: 18583,
-// 3: 284}` later, and `{1: 1318, 2: 2439, 3: 328, 5: 16267}` after that), plus
-// request ids (`bot-<uuid>`, `sessionID`) — i.e. it looks like a telemetry/usage
-// record. The binary's own protobuf descriptors say `output_tokens` is field 3
-// and `prompt_tokens` is field 5, which is *consistent* with 3 = output and
-// 5 = cached prompt (2 = non-cached prompt).
-//
-// Consistent is not confirmed, so nothing here is counted: the numbers are
-// reported as `candidate` and the source shows as "detected, usage unconfirmed".
-// One controlled message in Antigravity (paste a file of known size) settles the
-// mapping by showing which field moves — see STATUS ㉜.
+// Each MODEL / CHECKPOINT step carries top-level `input_tokens`,
+// `cache_read_tokens`, `output_tokens`, `created_at`, and (for MODEL steps)
+// `model`. Verified turn-by-turn on real conversations: `input_tokens` is the
+// *uncached* prompt and `cache_read_tokens` is the cached prefix (each turn's
+// `cache_read_tokens` equals the previous turn's `input_tokens + cache_read_tokens`
+// to within 1 token), so total input = `input_tokens + cache_read_tokens`.
 
-pub(crate) fn pb_varint(b: &[u8], i: &mut usize) -> Option<u64> {
-    let mut v = 0u64; let mut shift = 0;
-    loop {
-        let c = *b.get(*i)?;
-        *i += 1;
-        v |= ((c & 0x7F) as u64) << shift;
-        if c & 0x80 == 0 { return Some(v); }
-        shift += 7;
-        if shift > 63 { return None; }
-    }
-}
-
-/// Walk one level and return the raw bytes of the first occurrence of `want`.
-pub(crate) fn pb_field(b: &[u8], want: u32) -> Option<Vec<u8>> {
-    let mut i = 0usize;
-    while i < b.len() {
-        let key = pb_varint(b, &mut i)?;
-        let (field, wt) = ((key >> 3) as u32, (key & 7) as u32);
-        match wt {
-            0 => { pb_varint(b, &mut i)?; }
-            2 => {
-                let len = pb_varint(b, &mut i)? as usize;
-                let end = i.checked_add(len)?.min(b.len());
-                let chunk = b[i..end].to_vec();
-                if field == want { return Some(chunk); }
-                i = end;
+/// Extract the raw `<conv-id>` directory name from
+/// `.../brain/<conv-id>/.system_generated/logs/transcript.jsonl`.
+pub(crate) fn antigravity_conv_id(fp: &Path) -> Option<String> {
+    for p in fp.ancestors() {
+        if p.file_name().map(|n| n == "brain").unwrap_or(false) {
+            if let Ok(rel) = fp.strip_prefix(p) {
+                if let Some(conv) = rel.components().next() {
+                    return Some(conv.as_os_str().to_string_lossy().to_string());
+                }
             }
-            5 => i += 4,
-            1 => i += 8,
-            _ => return None,
         }
     }
     None
 }
 
-/// Walk one level and return the value of the first *varint* field `want`.
-/// (`pb_field` returns length-delimited payloads; usage counters are varints.)
-pub(crate) fn pb_varint_field(b: &[u8], want: u32) -> Option<u64> {
-    let mut i = 0usize;
+/// Extract the short session key for an Antigravity transcript.
+pub(crate) fn antigravity_session_id(fp: &Path) -> String {
+    if let Some(conv) = antigravity_conv_id(fp) {
+        return short_id(&conv);
+    }
+    let stem = fp.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    short_id(&stem)
+}
+
+/// Percent-decode a `file://` URI path (UTF-8 Chinese directory names, spaces,
+/// etc.). Invalid `%` sequences are kept verbatim so it never panics or drops
+/// characters.
+pub(crate) fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
     while i < b.len() {
-        let key = pb_varint(b, &mut i)?;
-        let (field, wt) = ((key >> 3) as u32, (key & 7) as u32);
-        match wt {
-            0 => {
-                let v = pb_varint(b, &mut i)?;
-                if field == want { return Some(v); }
-            }
-            2 => {
-                let len = pb_varint(b, &mut i)? as usize;
-                i = i.checked_add(len)?.min(b.len());
-            }
-            5 => i += 4,
-            1 => i += 8,
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Candidate (prompt, cached, output) for one generation, per the field-number
-/// hypothesis above. `None` when the blob does not carry that message.
-pub(crate) fn antigravity_usage(blob: &[u8]) -> Option<(i64, i64, i64)> {
-    let one = pb_field(blob, 1)?;
-    let four = pb_field(&one, 4)?;
-    let get = |n: u32| pb_varint_field(&four, n).unwrap_or(0) as i64;
-    let (prompt, cached, output) = (get(2), get(5), get(3));
-    if prompt + cached + output == 0 { return None; }
-    Some((prompt, cached, output))
-}
-
-/// Detect Antigravity conversations and report the candidate numbers without
-/// counting them. Cheap by construction: at most 40 databases per call.
-pub(crate) fn antigravity_peek() -> Value {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let dir = PathBuf::from(home).join(".gemini/antigravity/conversations");
-    let (mut files, mut bytes, mut gens) = (0u32, 0u64, 0u32);
-    let (mut prompt, mut cached, mut output) = (0i64, 0i64, 0i64);
-    let (mut newest_ms, mut newest_id) = (0i64, String::new());
-    let mut opened = 0;
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("db") { continue; }
-            files += 1;
-            let meta = std::fs::metadata(&path).ok();
-            bytes += meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            if let Some(t) = meta.and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-            {
-                if t > newest_ms {
-                    newest_ms = t;
-                    newest_id = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                }
-            }
-            if opened >= 40 { continue; }
-            opened += 1;
-            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let Ok(conn) = rusqlite::Connection::open_with_flags(&path, flags) else { continue };
-            let Ok(mut stmt) = conn.prepare("SELECT data FROM gen_metadata") else { continue };
-            let Ok(rows) = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)) else { continue };
-            for blob in rows.flatten() {
-                if let Some((p, c, o)) = antigravity_usage(&blob) {
-                    gens += 1; prompt += p; cached += c; output += o;
-                }
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
         }
+        out.push(b[i]);
+        i += 1;
     }
-    json!({
-        "files": files, "bytes": bytes, "generations": gens,
-        "candidate": {"prompt": prompt, "cached": cached, "output": output},
-        "newest": {"id": newest_id, "t": newest_ms},
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Normalise one Antigravity `workspace_uris` entry (`file:///Users/.../%E4%B8%AD...`)
+/// into the same `home_short` project label every other parser uses.
+pub(crate) fn antigravity_workspace_path(uri: &str) -> Option<String> {
+    let stripped = strip_file_url(uri.trim());
+    let decoded = percent_decode(&stripped);
+    let trimmed = decoded.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(home_short(trimmed))
+}
+
+/// Read `conversation_id → project label` from Antigravity's central index
+/// (`~/.gemini/antigravity/conversation_summaries.db`), copying sidecars first
+/// so we see WAL writes without contending for locks. Subagent conversations
+/// with an empty `workspace_uris` inherit their `parent_conversation_id`'s
+/// workspace.
+pub(crate) fn load_antigravity_projects() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let home = home_dir();
+    if home.is_empty() {
+        return out;
+    }
+    let db = std::path::PathBuf::from(&home).join(".gemini/antigravity/conversation_summaries.db");
+    if !db.exists() {
+        return out;
+    }
+    let tmp = copy_sqlite_with_sidecars(&db);
+    let read_path = tmp.as_ref().map(|d| d.join("conversation_summaries.db")).unwrap_or(db);
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(conn) = rusqlite::Connection::open_with_flags(&read_path, flags) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries",
+        ) {
+            let mut raw_rows: Vec<(String, String, String)> = Vec::new();
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0).unwrap_or_default(),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if !row.0.is_empty() {
+                        raw_rows.push(row);
+                    }
+                }
+            }
+            let parse_first = |ws_json: &str| -> Option<String> {
+                let arr: Vec<String> = serde_json::from_str(ws_json).ok()?;
+                arr.into_iter().find_map(|u| antigravity_workspace_path(&u))
+            };
+            for (cid, ws, _) in &raw_rows {
+                if let Some(proj) = parse_first(ws) {
+                    out.insert(cid.clone(), proj);
+                }
+            }
+            // Subagents without their own workspace_uris inherit their parent's.
+            for (cid, _, parent) in &raw_rows {
+                if !out.contains_key(cid) && !parent.is_empty() {
+                    if let Some(proj) = out.get(parent).cloned() {
+                        out.insert(cid.clone(), proj);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(d) = &tmp {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    out
+}
+
+pub(crate) fn antigravity_line(
+    d: &Value,
+    fp: &Path,
+    mtime: i64,
+    meta: &HashMap<String, CodexMeta>,
+) -> Option<Record> {
+    let uncached_in = get_i64(d, &["input_tokens"]);
+    let cached = get_i64(d, &["cache_read_tokens"]);
+    let output = get_i64(d, &["output_tokens"]);
+    if uncached_in + cached + output == 0 {
+        return None;
+    }
+    let input = uncached_in.saturating_add(cached);
+    let model = d.get("model").and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("antigravity")
+        .to_string();
+    let ms = iso_to_ms(d.get("created_at").or_else(|| d.get("timestamp")).unwrap_or(&Value::Null))
+        .unwrap_or(mtime);
+    let conv_id = antigravity_conv_id(fp);
+    let proj = conv_id.as_deref()
+        .and_then(|cid| meta.get(&format!("9|{cid}")))
+        .and_then(|m| m.cwd.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("antigravity")
+        .to_string();
+    Some(Record {
+        a: 9,
+        m: model,
+        t: ms,
+        i: input,
+        o: output,
+        c: cached,
+        s: conv_id.as_deref().map(short_id).unwrap_or_else(|| antigravity_session_id(fp)),
+        p: proj,
     })
 }
 
@@ -318,7 +360,7 @@ pub(crate) fn wb_line(d: &Value) -> Option<(i64, i64, i64, String, i64)> {
                 cached += get_i64(x, &["cached_tokens"]);
             }
         }
-        Some(Value::Object(_)) => cached += get_i64(u, &["cached_tokens"]),
+        Some(obj @ Value::Object(_)) => cached += get_i64(obj, &["cached_tokens"]),
         _ => {}
     }
     cached += get_i64(u, &["cache_read_input_tokens"]);
@@ -685,7 +727,7 @@ pub(crate) fn pi_line(d: &Value, fp: &Path, mtime: i64, meta: &mut HashMap<Strin
     // name as-is (no truncation — a cut-off path is worse than a long one).
     let p = meta.get(key).and_then(|m| m.cwd.as_deref()).map(home_short)
         .or_else(|| fp.parent()?.file_name().map(|s| s.to_string_lossy().to_string()))?;
-    Some(Record { a: 6, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
+    Some(Record { a: 5, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
 }
 
 // Kimi CLI: legacy ~/.kimi/sessions/<md5>/<sid>/context.jsonl records internal
@@ -742,7 +784,7 @@ pub(crate) fn kimi_line(d: &Value, fp: &Path, mtime: i64) -> Option<Record> {
     let ms = iso_to_ms(d.get("timestamp").or_else(|| d.get("ts")).unwrap_or(&Value::Null))
         .unwrap_or(mtime);
     let (p, sess) = kimi_ids(fp)?;
-    Some(Record { a: 7, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
+    Some(Record { a: 6, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
 }
 
 // iFlow CLI (gemini-cli fork): ~/.iflow/projects/<proj>/session-*.jsonl with a
@@ -766,7 +808,7 @@ pub(crate) fn iflow_line(d: &Value, fp: &Path, mtime: i64) -> Option<Record> {
     let fname = fp.file_name()?.to_string_lossy().to_string();
     let sess: String = fname.strip_prefix("session-").unwrap_or(&fname)
         .trim_end_matches(".jsonl").chars().take(8).collect();
-    Some(Record { a: 8, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
+    Some(Record { a: 7, m: model, t: ms, i: input, o: output, c: cached, s: sess, p })
 }
 
 // Qoder CLI: ~/.qoder/projects/<proj>/<session>.jsonl — Claude-Code-like
@@ -791,7 +833,7 @@ pub(crate) fn qoder_line(d: &Value, fp: &Path, mtime: i64) -> Option<Record> {
         .and_then(Value::as_str).unwrap_or("qd");
     let dir = fp.parent()?.file_name()?.to_string_lossy().to_string();
     let p: String = dir.chars().take(16).collect();
-    Some(Record { a: 9, m: model, t: ms, i: base_in + cached + cache_w, o: outp, c: cached,
+    Some(Record { a: 8, m: model, t: ms, i: base_in + cached + cache_w, o: outp, c: cached,
                   s: sess.chars().take(8).collect(), p })
 }
 
@@ -834,6 +876,7 @@ pub(crate) fn parse_line(agent: u8, d: &Value, fp: &Path, meta: &mut HashMap<Str
         6 => kimi_line(d, fp, mtime),
         7 => iflow_line(d, fp, mtime),
         8 => qoder_line(d, fp, mtime),
+        9 => antigravity_line(d, fp, mtime, meta),
         n if n >= 10 => {   // user-added sources: same Record shape, their own parser
             let src = custom.sources.get((n - 10) as usize)?;
             if !src.enabled { return None; }
